@@ -3461,10 +3461,10 @@ try {
       getSystemPrompt: () => "system",
       getEntries: () => [],
     };
-    // The pifold arm puts the runtime on message_end and session_shutdown too, and the
-    // experiment registers its own AFTER it, so the experiment's handler is the last one.
-    // The counts are pinned: a reordering that would drive the runtime's handler instead
-    // fails here rather than silently measuring nothing.
+    // The pifold arm puts the runtime on before_provider_request, message_end and
+    // session_shutdown too, and the experiment registers its own AFTER it, so the
+    // experiment's handler is the last one. The counts are pinned: a reordering that would
+    // drive the runtime's handler instead fails here rather than silently measuring nothing.
     const own = (name, expected) => {
       const list = handlers.get(name) ?? [];
       assert.equal(list.length, expected,
@@ -3472,7 +3472,7 @@ try {
       return list[list.length - 1];
     };
     const runtimeShares = arm === "pifold" ? 2 : 1;
-    const request = own("before_provider_request", 1);
+    const request = own("before_provider_request", runtimeShares);
     const messageEnd = own("message_end", runtimeShares);
     for (const stop of stops) {
       request({ payload: { tools: [] } }, ctx);
