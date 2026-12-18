@@ -3758,6 +3758,52 @@ export function registerActiveContext(pi: any, options: {
     return operation;
   });
 
+  // Folding rewrites earlier messages in the projected transcript. Anthropic models with
+  // prefix-bound thinking reject the first post-fold request with HTTP 400 unless
+  // `thinking.block_binding.prefix_mismatch_behavior` is `"drop_block"` alongside the
+  // `thinking-binding-controls-2026-08-01` beta. Ensure both are present on Anthropic
+  // Messages requests with active thinking whenever the host or model descriptor did not
+  // already attach them.
+  const THINKING_BINDING_CONTROLS_BETA = "thinking-binding-controls-2026-08-01";
+  const isObjectRecord = (value: unknown): value is Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value);
+  const isAnthropicHost = (value: unknown): boolean => {
+    if (typeof value !== "string" || !value) return false;
+    try { return new URL(value).hostname.toLowerCase() === "api.anthropic.com"; }
+    catch { return false; }
+  };
+  pi.on("before_provider_request", (event: { payload: unknown }, ctx: any) => {
+    const payload = ownValue(event, "payload");
+    if (!isObjectRecord(payload)) return undefined;
+    const model = ownValue(ctx, "model");
+    if (ownValue(model, "api") !== "anthropic-messages") return undefined;
+    const thinking = ownValue(payload, "thinking");
+    if (!isObjectRecord(thinking) || ownValue(thinking, "type") === "disabled") return undefined;
+
+    const rawBetas = ownValue(payload, "betas");
+    const existingBetas = Array.isArray(rawBetas)
+      ? rawBetas.filter((value): value is string => typeof value === "string" && value.length > 0)
+      : [];
+    const hasBindingBeta = existingBetas.includes(THINKING_BINDING_CONTROLS_BETA);
+    const compat = ownValue(model, "compat");
+    const supportsBinding =
+      ownValue(compat, "supportsMidConvoEffort") === true ||
+      hasBindingBeta ||
+      isAnthropicHost(ownValue(model, "baseUrl"));
+    if (!supportsBinding) return undefined;
+
+    const hasBlockBinding = ownValue(thinking, "block_binding") !== undefined;
+    if (hasBlockBinding && hasBindingBeta) return undefined;
+
+    return {
+      ...payload,
+      ...(hasBindingBeta ? {} : { betas: [...existingBetas, THINKING_BINDING_CONTROLS_BETA] }),
+      ...(hasBlockBinding
+        ? {}
+        : { thinking: { ...thinking, block_binding: { prefix_mismatch_behavior: "drop_block" } } }),
+    };
+  });
+
   const applyAnchoredProviderMeasurement = async (
     measurement: ProviderContextMeasurement,
     ctx: any,

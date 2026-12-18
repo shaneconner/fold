@@ -20023,6 +20023,122 @@ async function gatePartialResultSaysItIsPartial() {
   }
 }
 
+/**
+ * GATE 192: ANTHROPIC THINKING BLOCKS DROP ON PREFIX MISMATCH (2026-12-18).
+ *
+ * Folding rewrites earlier messages in the projected transcript. On Anthropic models with
+ * prefix-bound thinking signatures, the first request after a fold fails with HTTP 400
+ * (`Invalid signature in thinking block`) unless the request carries
+ * `thinking.block_binding.prefix_mismatch_behavior: "drop_block"` alongside the
+ * `thinking-binding-controls-2026-08-01` beta. Ensure `pi-fold` attaches both on Anthropic
+ * Messages requests with active thinking whenever the host did not already set them, while
+ * leaving non-Anthropic APIs, unsupported gateways, and disabled thinking untouched.
+ *
+ * ANTI-VACUITY: on 4.3.3 no `before_provider_request` handler is registered, so the first
+ * assertion fails.
+ */
+async function gateAnthropicThinkingBlockBinding() {
+  const beta = "thinking-binding-controls-2026-08-01";
+  const built = makeFixture({ turns: 4, resultChars: 4_000, contextWindow: 200_000, sessionId: "thinking-binding" });
+  const runtime = makeRuntime(built);
+  await startRuntime(runtime);
+
+  const hook = runtime.handlers.get("before_provider_request");
+  assert.equal(typeof hook, "function", "pi-fold did not register a before_provider_request handler");
+
+  // Constant-effort Anthropic adaptive thinking with beta already present (Pi 1.4 shape).
+  const fableModel = {
+    provider: "anthropic",
+    id: "claude-fable-5-2",
+    api: "anthropic-messages",
+    compat: { forceAdaptiveThinking: true, supportsMidConvoEffort: true },
+  };
+  const constantEffortPayload = {
+    model: "claude-fable-5-2",
+    betas: ["fine-grained-tool-streaming-2025-05-14", beta],
+    thinking: { type: "adaptive", display: "summarized" },
+    messages: [{ role: "user", content: "hi" }],
+  };
+  const updated = hook({ type: "before_provider_request", payload: constantEffortPayload }, { ...runtime.ctx, model: fableModel });
+  assert(updated && typeof updated === "object", "expected a replacement payload with block_binding");
+  assert.deepEqual(updated.thinking.block_binding, { prefix_mismatch_behavior: "drop_block" });
+  assert.equal(updated.thinking.type, "adaptive");
+  assert.equal(updated.thinking.display, "summarized");
+  assert.deepEqual(updated.betas, ["fine-grained-tool-streaming-2025-05-14", beta]);
+  assert.equal(constantEffortPayload.thinking.block_binding, undefined, "original payload was mutated in place");
+
+  // Beta absent despite supportsMidConvoEffort: appends the beta alongside existing betas.
+  const noBetaPayload = {
+    model: "claude-opus-5-5",
+    betas: ["fine-grained-tool-streaming-2025-05-14"],
+    thinking: { type: "adaptive" },
+    messages: [],
+  };
+  const withBeta = hook({ type: "before_provider_request", payload: noBetaPayload }, { ...runtime.ctx, model: fableModel });
+  assert.deepEqual(withBeta.betas, ["fine-grained-tool-streaming-2025-05-14", beta]);
+  assert.deepEqual(withBeta.thinking.block_binding, { prefix_mismatch_behavior: "drop_block" });
+
+  // Beta present without compat flag still receives drop_block.
+  const betaOnlyModel = { provider: "anthropic-credits", id: "claude-fable-5-2", api: "anthropic-messages" };
+  const betaOnly = hook(
+    { type: "before_provider_request", payload: { model: "claude-fable-5-2", betas: [beta], thinking: { type: "adaptive" } } },
+    { ...runtime.ctx, model: betaOnlyModel },
+  );
+  assert.deepEqual(betaOnly.thinking.block_binding, { prefix_mismatch_behavior: "drop_block" });
+
+  // Direct api.anthropic.com model without supportsMidConvoEffort still receives both beta and drop_block.
+  const directAnthropicModel = {
+    provider: "anthropic",
+    id: "claude-fable-5",
+    api: "anthropic-messages",
+    baseUrl: "https://api.anthropic.com",
+    compat: { forceAdaptiveThinking: true },
+  };
+  const directResult = hook(
+    { type: "before_provider_request", payload: { model: "claude-fable-5", thinking: { type: "adaptive" }, messages: [] } },
+    { ...runtime.ctx, model: directAnthropicModel },
+  );
+  assert.deepEqual(directResult.betas, [beta]);
+  assert.deepEqual(directResult.thinking.block_binding, { prefix_mismatch_behavior: "drop_block" });
+
+  // Existing block_binding + beta is respected as a no-op.
+  const alreadyBound = {
+    model: "claude-fable-5-2",
+    betas: [beta],
+    thinking: { type: "adaptive", block_binding: { prefix_mismatch_behavior: "error" } },
+  };
+  assert.equal(hook({ type: "before_provider_request", payload: alreadyBound }, { ...runtime.ctx, model: fableModel }), undefined);
+
+  // Disabled thinking, missing thinking, non-Anthropic APIs, and unsupported anthropic-messages models stay untouched.
+  assert.equal(
+    hook({ type: "before_provider_request", payload: { model: "claude-fable-5-2", betas: [beta], thinking: { type: "disabled" } } },
+      { ...runtime.ctx, model: fableModel }),
+    undefined,
+  );
+  assert.equal(
+    hook({ type: "before_provider_request", payload: { model: "claude-fable-5-2", betas: [beta] } },
+      { ...runtime.ctx, model: fableModel }),
+    undefined,
+  );
+  assert.equal(
+    hook({ type: "before_provider_request", payload: { model: "gpt-6-astra", thinking: { type: "adaptive" } } },
+      { ...runtime.ctx, model: { provider: "openai-codex", id: "gpt-6-astra", api: "openai-responses" } }),
+    undefined,
+  );
+  assert.equal(
+    hook({ type: "before_provider_request", payload: { model: "qwen3.8-max", thinking: { type: "enabled", budget_tokens: 1024 } } },
+      { ...runtime.ctx, model: { provider: "opencode-go", id: "qwen3.8-max", api: "anthropic-messages", compat: {} } }),
+    undefined,
+  );
+
+  return {
+    beta,
+    injectedOnConstantEffort: true,
+    appendedMissingBeta: true,
+    untouchedCases: 5,
+  };
+}
+
 const gates = [
   [1, "Registration, parse and deployment branding", gateRegistrationAndBranding],
   [2, "The durable record: lattice, chain and rollback", gateDurableRecord],
@@ -20161,6 +20277,7 @@ const gates = [
   [188, "One tool result cannot wedge the session", gateOneToolResultCannotWedgeTheSession],
   [190, "A foreign Symbol does not stop folding", gateForeignSymbolDoesNotStopFolding],
   [191, "A partial result says it is partial", gatePartialResultSaysItIsPartial],
+  [192, "Anthropic thinking blocks drop on prefix mismatch", gateAnthropicThinkingBlockBinding],
   [189, "The package entry is the whole deployment", gatePackageEntryIsTheWholeDeployment],
   [174, "A bounded delta run keeps the replay bounded", gateBoundedDeltaRun],
   [175, "A fold is proven once per replay", gateFoldProvenOncePerReplay],
