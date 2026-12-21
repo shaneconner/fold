@@ -1,6 +1,6 @@
 {
   "name": "dsh-fold",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Lossless context folding for DeepSeek Harness: the oldest span is replaced by a brief, and the originals stay in the session log.",
   "keywords": ["dsh-plugin", "dsh", "context", "context-management", "compaction", "folding"],
   "type": "module",
