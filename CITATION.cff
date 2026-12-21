@@ -8,7 +8,7 @@ authors:
     given-names: Shane
 version: 4.4.0
 date-released: 2026-12-18
-license: MIT
+license-url: "https://github.com/shaneconner/fold/blob/main/LICENSE"
 repository-code: "https://github.com/shaneconner/fold"
 url: "https://shaneconner.com/projects/pi-fold/"
 identifiers:

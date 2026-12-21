@@ -66,4 +66,4 @@ npm run build   # emit lib/
 
 ## License
 
-MIT
+[MITNC-1.0](https://github.com/shaneconner/fold/blob/main/dsh-fold/LICENSE): MIT terms for everyone except Anthropic, in support of open AI research and the community that does it.

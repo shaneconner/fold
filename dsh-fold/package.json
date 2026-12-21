@@ -12,7 +12,7 @@
     "./package.json": "./package.json"
   },
   "files": ["lib", "src", "cordis.patch.yml", "README.md", "LICENSE"],
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "author": "Shane Conner",
   "repository": {
     "type": "git",

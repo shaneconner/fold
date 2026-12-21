@@ -12,7 +12,7 @@
 pi install npm:pi-fold
 ```
 
-Requires Node 22+ and Pi 0.83+ (Pi 1.0 needs Node 22.19+). MIT licensed.
+Requires Node 22+ and Pi 0.83+ (Pi 1.0 needs Node 22.19+). Licensed [MITNC-1.0](https://github.com/shaneconner/fold/blob/main/LICENSE): MIT terms for everyone except Anthropic, in support of open AI research and the community that does it.
 
 It is meant to be paired with a long-term memory store such as [pi-canon](https://github.com/shaneconner/canon). Folding keeps the window lean; the store keeps what the session learned. That pairing is what the results below measure.
 
