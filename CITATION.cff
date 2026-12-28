@@ -6,8 +6,8 @@ type: software
 authors:
   - family-names: Conner
     given-names: Shane
-version: 4.4.1
-date-released: 2026-12-20
+version: 4.4.2
+date-released: 2026-12-28
 license-url: "https://github.com/shaneconner/fold/blob/main/LICENSE"
 repository-code: "https://github.com/shaneconner/fold"
 url: "https://shaneconner.com/projects/pi-fold/"
