@@ -33,6 +33,7 @@ import {
   childFoldIds,
   flattenFoldRefs,
   foldIdFor,
+  MAX_ACTIVE_FOLD_RECORDS,
   parsePendingMarks,
   pendingMarkKey,
 } from "./persistence.ts";
@@ -739,15 +740,44 @@ export function consolidationMarks(input: {
   }));
 }
 
+function admissiblePendingShare(
+  snapshot: ActiveContextSnapshot,
+  state: ActiveContextState,
+  maxFolds: number,
+  eligibleOnly: boolean,
+): number {
+  if (snapshot.budgetTokens <= 0) return 0;
+  const held = new Set(state.folds.map((fold) => fold.id));
+  let slotsRemaining = Math.max(0, maxFolds - state.folds.length);
+  let freedBytes = 0;
+  for (const mark of pendingMarks(state)) {
+    if (eligibleOnly && markEligibility(snapshot, state, mark) !== "eligible") continue;
+    if (mark.mark === "fold" && !held.has(mark.id)) {
+      if (slotsRemaining <= 0) continue;
+      slotsRemaining -= 1;
+    }
+    freedBytes += markFreedBytes(snapshot, state, mark);
+  }
+  return estimatedTokens(freedBytes) / snapshot.budgetTokens;
+}
+
 export function topUpMarks(input: {
   snapshot: ActiveContextSnapshot;
   state: ActiveContextState;
   ordinal: number;
   targetShare: number;
   eligibleOnly?: boolean;
+  maxFolds?: number;
 }): PendingFoldMark[] {
   const { snapshot } = input;
   const target = input.targetShare;
+  const maxFolds = input.maxFolds ?? MAX_ACTIVE_FOLD_RECORDS;
+  const held = new Set(input.state.folds.map((fold) => fold.id));
+  let slotsRemaining = Math.max(0, maxFolds - input.state.folds.length);
+  for (const existing of pendingMarks(input.state)) {
+    if (input.eligibleOnly && markEligibility(snapshot, input.state, existing) !== "eligible") continue;
+    if (existing.mark === "fold" && !held.has(existing.id)) slotsRemaining -= 1;
+  }
   const claimed = claimedRefKeys(input.state);
   const marks: PendingFoldMark[] = [];
   let state = input.state;
@@ -756,7 +786,7 @@ export function topUpMarks(input: {
     return input.eligibleOnly ? accounting.eligibleFreedBudgetShare : accounting.freedBudgetShare;
   };
   let share = progress(state);
-  while (share < target) {
+  while (share < target && slotsRemaining > 0) {
     const candidate = selectAutomaticSpan(snapshot, state, claimed);
     if (!candidate) break;
     const mark = foldMarkFor({
@@ -769,6 +799,7 @@ export function topUpMarks(input: {
     if (!addition.added) break;
     state = addition.state;
     marks.push(mark);
+    if (!held.has(mark.id)) slotsRemaining -= 1;
     for (const ref of candidate.sourceRefs) claimed.add(objectRefKey(ref));
     share = progress(state);
   }
@@ -790,15 +821,15 @@ export function refoldMarks(input: {
   ordinal: number;
   targetShare: number;
   eligibleOnly?: boolean;
+  maxFolds?: number;
 }): PendingMark[] {
   const { snapshot } = input;
+  const maxFolds = input.maxFolds ?? MAX_ACTIVE_FOLD_RECORDS;
   const marks: PendingMark[] = [];
   let state = input.state;
   const claimedFoldIds = markedFoldIds(state);
-  const progress = (value: ActiveContextState): number => {
-    const accounting = markAccounting(snapshot, value);
-    return input.eligibleOnly ? accounting.eligibleFreedBudgetShare : accounting.freedBudgetShare;
-  };
+  const progress = (value: ActiveContextState): number =>
+    admissiblePendingShare(snapshot, value, maxFolds, Boolean(input.eligibleOnly));
   let share = progress(state);
   while (share < input.targetShare) {
     const foldId = selectAutomaticRefold(snapshot, state, claimedFoldIds);
@@ -969,6 +1000,12 @@ export async function commitPendingMarks(input: {
    * rollback is not housekeeping and takes everything it can.
    */
   applyTargetBytes?: number;
+  /**
+   * Maximum total folds the closure may hold after this commit (defaults to
+   * `MAX_ACTIVE_FOLD_RECORDS`). New fold marks beyond the cap stay pending rather than
+   * producing an unpersistable closure, while `refold` marks still apply.
+   */
+  maxFolds?: number;
 }): Promise<CommitEpochResult> {
   // THE CURRENT-TURN GUARD IS DELETED (Shane, 2026-08-23: "you're using turns as the
   // boundaries, which should not be the case. It should be at the most granular level,
@@ -982,10 +1019,12 @@ export async function commitPendingMarks(input: {
   // is deleted with it. What protects the working set now is structural and event-level:
   // an incomplete batch is never proposable, the depth bound stops the routine commit at
   // the aim, and the stalest-first cut order leaves the newest events raw.
-  const marks = pendingMarks(input.state);
+  const marks = [...pendingMarks(input.state)];
   const retained: PendingMark[] = [];
   const held = new Set(input.state.folds.map((fold) => fold.id));
   const deferred: PendingMark[] = [];
+  const deferredIds = new Set<string>();
+  const maxFolds = input.maxFolds ?? MAX_ACTIVE_FOLD_RECORDS;
   const awaitingMintedChild = (mark: PendingMark): boolean =>
     markSpanRefs(input.state, mark).unresolved?.pending === true;
   if (input.retainIneligible) {
@@ -1039,10 +1078,15 @@ export async function commitPendingMarks(input: {
   const bounded: PendingMark[] = [];
   if (input.applyTargetBytes !== undefined && input.applyTargetBytes > 0) {
     let freed = 0;
+    let slotsRemaining = Math.max(0, maxFolds - input.state.folds.length);
     for (const mark of base) {
       if (freed >= input.applyTargetBytes) {
         bounded.push(mark);
         continue;
+      }
+      if (mark.mark === "fold" && !held.has(mark.id)) {
+        if (slotsRemaining <= 0) continue;
+        slotsRemaining -= 1;
       }
       freed += markFreedBytes(input.snapshot, input.state, mark);
     }
@@ -1079,10 +1123,27 @@ export async function commitPendingMarks(input: {
         continue;
       }
       const parts = clone(mark.parts);
+      if (state.folds.length >= maxFolds && !state.folds.some((fold) => fold.id === mark.id)) {
+        deferred.push(mark);
+        deferredIds.add(mark.id);
+        refused.push({
+          mark: mark.mark,
+          id: mark.id,
+          origin: mark.origin,
+          reason: `active-context fold closure reached the ${maxFolds}-fold persistence limit; ` +
+            "this mark stays pending",
+          retained: true,
+        });
+        continue;
+      }
       const span = markSpanRefs(state, mark);
       if (span.unresolved) {
-        const { foldId, pending } = span.unresolved;
-        if (pending) deferred.push(mark);
+        const { foldId } = span.unresolved;
+        const pending = span.unresolved.pending || deferredIds.has(foldId);
+        if (pending) {
+          deferred.push(mark);
+          deferredIds.add(mark.id);
+        }
         refused.push({
           mark: mark.mark,
           id: mark.id,

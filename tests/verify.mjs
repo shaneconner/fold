@@ -4601,6 +4601,10 @@ async function gateProjectionBudgetFence() {
     { ...SEALED_SPINE, providerInputBudget: 30_600 },
   );
   await startRuntime(guardedOnly);
+  // 13 eligible reads (3,000 chars each, all folded by the first fence commit) plus one
+  // massive immature tail read (160,000 chars with only one later generation after it) so
+  // the fence exhausts every eligible span and still cannot fit the 30,600-token budget,
+  // making the post-rollback recovery genuinely unable to reduce the request further.
   for (let step = 0; step < 14; step += 1) {
     guardedOnly.appendMessage({
       role: "assistant",
@@ -4612,19 +4616,17 @@ async function gateProjectionBudgetFence() {
       role: "toolResult",
       toolCallId: `only-${step}`,
       toolName: "read",
-      content: [{ type: "text", text: `Only ${step}: ${"o".repeat(30_000)}` }],
+      content: [{ type: "text", text: `Only ${step}: ${"o".repeat(step === 13 ? 160_000 : 3_000)}` }],
       isError: false,
       timestamp: 800 + step,
     }, "excursion");
   }
-  for (let step = 0; step < 2; step += 1) {
-    guardedOnly.appendMessage({
-      role: "assistant",
-      content: [{ type: "text", text: `Still working ${step}.` }],
-      stopReason: "toolUse",
-      timestamp: 850 + step,
-    }, "excursion");
-  }
+  guardedOnly.appendMessage({
+    role: "assistant",
+    content: [{ type: "text", text: "Still working 0." }],
+    stopReason: "toolUse",
+    timestamp: 850,
+  }, "excursion");
   await measure(guardedOnly, 25_000, 34_000, undefined, "toolUse");
   await project(guardedOnly);
   await settle();
@@ -20131,11 +20133,978 @@ async function gateAnthropicThinkingBlockBinding() {
     undefined,
   );
 
+  // Pi 1.12 exposes `ctx.model` via an accessor getter on ExtensionContext, not an own data
+  // property; `before_provider_request` must read through the getter rather than `ownValue(ctx, "model")`.
+  const getterCtx = Object.create(runtime.ctx, {
+    model: { get: () => fableModel, enumerable: true, configurable: true },
+  });
+  const updatedViaGetter = hook({ type: "before_provider_request", payload: constantEffortPayload }, getterCtx);
+  assert(updatedViaGetter && typeof updatedViaGetter === "object",
+    "before_provider_request failed to read ctx.model through a Pi-style getter");
+  assert.deepEqual(updatedViaGetter.thinking.block_binding, { prefix_mismatch_behavior: "drop_block" });
+
   return {
     beta,
     injectedOnConstantEffort: true,
+    injectedViaModelGetter: true,
     appendedMissingBeta: true,
     untouchedCases: 5,
+  };
+}
+
+/**
+ * GATE 193 (issue #27): long sessions scale past 4,096 folds / 512 KB checkpoints,
+ * commitPendingMarks admits only what fits under maxFolds, bare /fold rolls back
+ * uncommitted state when persistence fails, message_end stops hammering persist while
+ * suspended, and suspendAutomatic deduplicates distinct repeat causes.
+ */
+async function gateFoldClosurePersistenceBoundsAndRollback() {
+  assert(context.MAX_ACTIVE_FOLD_RECORDS >= 65_536,
+    `expected MAX_ACTIVE_FOLD_RECORDS >= 65536, got ${context.MAX_ACTIVE_FOLD_RECORDS}`);
+  assert(context.MAX_ACTIVE_STATE_EVENT_BYTES >= 16 * 1024 * 1024,
+    `expected MAX_ACTIVE_STATE_EVENT_BYTES >= 16 MiB, got ${context.MAX_ACTIVE_STATE_EVENT_BYTES}`);
+
+  // 1. A 4,800-fold closure (exceeding both the old 4,096-fold cap and the old 512 KB
+  //    state-event wire cap) serializes as a v2 checkpoint and reloads cleanly.
+  const largeSessionId = "issue27-large-closure";
+  const largeFolds = [];
+  const largeEntries = [];
+  const foldCount = 4_800;
+  for (let index = 0; index < foldCount; index += 1) {
+    const ref = {
+      sessionId: largeSessionId,
+      entryId: `entry-${String(index).padStart(5, "0")}`,
+      role: "toolResult",
+      sha256: json.sha256Value({ index }),
+    };
+    const parts = [{ kind: "raw", ref }];
+    const id = context.foldIdFor("tool-result", parts);
+    const fold = {
+      id,
+      kind: "tool-result",
+      parentId: null,
+      parts,
+      brief: `Completed check ${index} over src/mod-${index}.ts.`,
+      provenance: { kind: "deterministic" },
+      sourceSha256: json.sha256Value([ref]),
+      sourceChars: 12_000,
+      placeholderChars: 240,
+      createdAt: index,
+    };
+    largeFolds.push(fold);
+    largeEntries.push({
+      type: "custom",
+      customType: context.ACTIVE_CONTEXT_FOLD_RECORD_ENTRY,
+      id: `rec-${index}`,
+      parentId: index === 0 ? null : `rec-${index - 1}`,
+      data: {
+        version: 1,
+        sessionId: largeSessionId,
+        foldId: fold.id,
+        recordSha256: json.sha256Value(fold),
+        fold,
+      },
+    });
+  }
+  const largeState = {
+    version: 1,
+    sessionId: largeSessionId,
+    revision: 11_451,
+    folds: largeFolds,
+    expanded: [],
+    protected: [],
+    tokensSinceToolFold: 0,
+    leases: {},
+  };
+  const checkpoint = context.makeStateCheckpoint(largeState);
+  const checkpointBytes = Buffer.byteLength(json.stableStringify(checkpoint), "utf8");
+  assert(checkpointBytes > 512 * 1024,
+    `expected 4,800-fold checkpoint (${checkpointBytes} bytes) to exceed the old 512 KB cap`);
+  largeEntries.push({
+    type: "custom",
+    customType: context.ACTIVE_CONTEXT_STATE_ENTRY,
+    id: "state-checkpoint",
+    parentId: `rec-${foldCount - 1}`,
+    data: checkpoint,
+  });
+  const reloadedLarge = context.materializeStatePersistence(largeEntries, largeSessionId);
+  assert.equal(reloadedLarge.state.folds.length, foldCount,
+    "4,800-fold checkpoint did not reload with all folds intact");
+
+  // 2. commitPendingMarks enforces maxFolds: admits only available slots, retains excess
+  //    new fold marks and any dependent consolidation marks, and still allows refold.
+  const built = makeFixture({ turns: 14, resultChars: 12_000, contextWindow: 100_000, sessionId: "issue27-cap" });
+  const empty = context.emptyActiveContextState(built.sessionId);
+  const marks = context.topUpMarks({
+    snapshot: built.snapshot,
+    state: empty,
+    ordinal: 1,
+    eligibleOnly: false,
+    targetShare: 1,
+  });
+  assert(marks.length >= 4, `expected at least 4 marks to test maxFolds capping, got ${marks.length}`);
+  const childA = marks[0];
+  const childB = marks[1];
+  const childC = marks[2];
+  const parentParts = [{ kind: "fold", foldId: childA.id }, { kind: "fold", foldId: childC.id }];
+  const dependentParent = {
+    mark: "fold",
+    id: context.foldIdFor("consolidation", parentParts),
+    kind: "consolidation",
+    parts: parentParts,
+    brief: "Grouped two capped child folds covering src/a.ts and src/c.ts.",
+    briefProvenance: { kind: "deterministic" },
+    origin: "ladder",
+    ordinal: 2,
+  };
+  const cappedState = context.withPendingMarks(empty, [childA, childB, childC, dependentParent]);
+  const capped = await context.commitPendingMarks({
+    snapshot: built.snapshot,
+    state: cappedState,
+    generation: 1,
+    retainIneligible: true,
+    maxFolds: 2,
+  });
+  assert.equal(capped.state.folds.length, 2, "commitPendingMarks exceeded maxFolds");
+  assert.equal(capped.applied.length, 2, "commitPendingMarks did not admit the 2 available slots");
+  assert.equal(capped.retained.length, 2,
+    "both the capped child and its dependent consolidation mark must stay pending");
+  assert(capped.retained.some((mark) => mark.id === childC.id), "excess child mark was dropped instead of retained");
+  assert(capped.retained.some((mark) => mark.id === dependentParent.id),
+    "dependent consolidation mark was dropped instead of retained");
+  // Persistence projection must keep BOTH the deferred child mark AND its dependent
+  // consolidation mark (whose child is still pending rather than standing in state.folds).
+  const projectedCapped = context.persistenceProjection(capped.state, built.snapshot);
+  assert.equal(projectedCapped.pendingMarks?.length, 2,
+    "persistenceProjection dropped a dependent consolidation mark whose child is still pending");
+  assert(projectedCapped.pendingMarks.some((mark) => mark.id === childC.id));
+  assert(projectedCapped.pendingMarks.some((mark) => mark.id === dependentParent.id));
+
+  // Even at 0 remaining slots (state.folds.length === maxFolds), refoldMarks must NOT credit
+  // inadmissible pending new fold marks toward targetShare, and commitPendingMarks must still
+  // apply the refold under a tight applyTargetBytes cap.
+  const expandedFirst = context.setFoldProjectionState(capped.state, capped.state.folds[0].id, "expanded");
+  const autoRefoldsAtCap = context.refoldMarks({
+    snapshot: built.snapshot,
+    state: expandedFirst,
+    ordinal: 3,
+    targetShare: 0.01,
+    maxFolds: 2,
+  });
+  assert.equal(autoRefoldsAtCap.length, 1,
+    "refoldMarks credited inadmissible pending new fold marks at capacity and skipped the expanded fold");
+  assert.equal(autoRefoldsAtCap[0].id, capped.state.folds[0].id);
+  const autoTopUpsAtCap = context.topUpMarks({
+    snapshot: built.snapshot,
+    state: expandedFirst,
+    ordinal: 3,
+    targetShare: 1,
+    maxFolds: 2,
+  });
+  assert.equal(autoTopUpsAtCap.length, 0,
+    "topUpMarks staged new unmintable fold marks despite 0 remaining fold slots");
+  const refoldFirst = autoRefoldsAtCap[0];
+  const childCFreedBytes = context.markFreedBytes(built.snapshot, expandedFirst, childC);
+  assert(childCFreedBytes > 100, "expected childC to carry measurable freed bytes");
+  const withRefold = context.withPendingMarks(expandedFirst, [childC, refoldFirst]);
+  const refoldedAtCap = await context.commitPendingMarks({
+    snapshot: built.snapshot,
+    state: withRefold,
+    generation: 1,
+    retainIneligible: true,
+    applyTargetBytes: Math.max(1, Math.floor(childCFreedBytes / 2)),
+    maxFolds: 2,
+  });
+  assert.equal(refoldedAtCap.state.folds.length, 2, "refold at cap changed fold count");
+  assert.equal(refoldedAtCap.applied.length, 1, "refold mark was blocked by inadmissible fold mark under applyTargetBytes");
+  assert.equal(refoldedAtCap.applied[0].mark, "refold");
+  assert.equal(refoldedAtCap.state.expanded.length, 0, "refold mark did not collapse expanded fold");
+  assert.equal(refoldedAtCap.retained.length, 1, "new fold mark at cap was not retained");
+
+  // 3. Bare /fold persistence failure rolls back uncommitted in-memory state AND delivers
+  //    NO commit receipt, subsequent message_end callbacks do not re-trigger persist(),
+  //    and distinct repeat suspend causes are emitted once rather than spammed.
+  let stateFault = null;
+  let stateWritesAfterFault = 0;
+  const runtime = makeRuntime(
+    makeFixture({ turns: 12, resultChars: 16_000, contextWindow: 100_000, sessionId: "issue27-rollback" }),
+    {
+      beforeAppend(customType) {
+        if (stateFault && customType === context.ACTIVE_CONTEXT_STATE_ENTRY) {
+          stateWritesAfterFault += 1;
+          throw new Error(stateFault);
+        }
+      },
+    },
+  );
+  await startRuntime(runtime);
+  await agentMarksBatch(runtime, 0);
+  await measure(runtime, 60_000, 100_000);
+  const durableBefore = materialized(runtime);
+  const durableFoldsBefore = durableBefore.folds.length;
+  const durableRevisionBefore = durableBefore.revision;
+
+  stateFault = "synthetic persistence failure A";
+  await runtime.commands.get("fold").handler("", runtime.ctx);
+  await settle();
+  const statusAfterFirst = (await toolStatus(runtime)).details;
+  assert.equal(statusAfterFirst.totalFolds, durableFoldsBefore,
+    "failed bare /fold left uncommitted folds in memory");
+  assert.equal(statusAfterFirst.automatic.curation.receipts.length, 0,
+    "failed bare /fold left a bogus commit receipt in curation.receipts");
+  assert.equal(contextEvents(runtime).filter((event) => event.kind === "context.receipt").length, 0,
+    "failed bare /fold emitted a context.receipt event for a rolled-back commit");
+  const projectionAfterFailedFold = await project(runtime);
+  assert(
+    !projectionAfterFailedFold.messages.some((message) =>
+      message.customType === "pi-fold-active-context-receipts"),
+    "failed bare /fold leaked a commit receipt block into the next provider projection",
+  );
+  const firstSuspend = contextEvents(runtime).find((event) => event.kind === "context.suspend");
+  assert(firstSuspend, "failed bare /fold emitted no context.suspend");
+  assert.equal(firstSuspend.state_revision, durableRevisionBefore,
+    "failed bare /fold left uncommitted revision in memory");
+  assert.equal(firstSuspend.durable_revision, durableRevisionBefore);
+  assert.equal(firstSuspend.folds_in_memory, durableFoldsBefore,
+    "failed bare /fold left uncommitted folds in suspend telemetry");
+  assert.equal(firstSuspend.folds_durable, durableFoldsBefore);
+
+  // Subsequent message_end callbacks while suspended must not keep hitting persist() or
+  // emitting duplicate context.suspend records.
+  const writesRightAfterFault = stateWritesAfterFault;
+  for (let step = 0; step < 3; step += 1) {
+    await measure(runtime, 62_000 + step * 2_000, 100_000, `post-suspend-${step}`);
+  }
+  const postSuspendMessageEndPersistAttempts = stateWritesAfterFault - writesRightAfterFault;
+  assert.equal(postSuspendMessageEndPersistAttempts, 0,
+    "message_end kept attempting durable state writes after automatic folding was suspended");
+
+  // A second distinct failure via user command emits exactly ONE repeat context.suspend
+  // record, and repeating that same second failure emits ZERO additional records.
+  stateFault = "synthetic persistence failure B";
+  await runtime.commands.get("fold").handler("", runtime.ctx);
+  await runtime.commands.get("fold").handler("", runtime.ctx);
+  await settle();
+  const suspends = contextEvents(runtime).filter((event) => event.kind === "context.suspend");
+  assert.equal(suspends.length, 2,
+    `expected 1 initial + 1 distinct repeat suspend event, got ${suspends.length}`);
+  assert.equal(suspends[0].repeat, false);
+  assert.equal(suspends[0].error, "synthetic persistence failure A");
+  assert.equal(suspends[1].repeat, true);
+  assert.equal(suspends[1].error, "synthetic persistence failure B");
+  assert.equal(suspends[1].folds_in_memory, durableFoldsBefore,
+    "repeat suspend saw diverged folds_in_memory instead of rolled-back state");
+
+  // 4. Manual actions (`reboundary`, `brief`, and failed `expand` with pinned pending mark)
+  //    must keep proposed state local until persist succeeds and never mutate live pendingMarks.
+  let manualFault = null;
+  const forest = await smallChapterForest(4);
+  const manualRuntime = makeRuntime(forest, {
+    initialEntries: [
+      ...forest.entries,
+      stateEntry(forest.sessionId, JSON.parse(json.stableStringify(forest.state)), "manual-rollback-state"),
+    ],
+    beforeAppend(customType) {
+      if (manualFault && customType === context.ACTIVE_CONTEXT_STATE_ENTRY) {
+        throw new Error(manualFault);
+      }
+    },
+  });
+  await startRuntime(manualRuntime);
+  await project(manualRuntime);
+  const seededRoots = context.orderedRoots(materialized(manualRuntime), forest.snapshot);
+  assert(seededRoots.length >= 2, "expected at least 2 chapter roots for reboundary rollback test");
+  const mergeRefs = [
+    ...context.flattenFoldRefs(seededRoots[0].fold, materialized(manualRuntime)),
+    ...context.flattenFoldRefs(seededRoots[1].fold, materialized(manualRuntime)),
+  ];
+  const foldsBeforeReboundary = (await toolStatus(manualRuntime)).details.totalFolds;
+  manualFault = "synthetic reboundary write failure";
+  await assert.rejects(
+    () => toolCall(manualRuntime, {
+      action: "reboundary",
+      ids: [mergeRefs[0].entryId, mergeRefs.at(-1).entryId],
+      brief: "Merged chapters covering both spans.",
+    }),
+    /synthetic reboundary write failure/,
+  );
+  manualFault = null;
+  assert.equal((await toolStatus(manualRuntime)).details.totalFolds, foldsBeforeReboundary,
+    "failed reboundary mutated in-memory fold closure instead of rolling back");
+  assert.equal(materialized(manualRuntime).folds.length, foldsBeforeReboundary);
+
+  // Failed `brief` on a pending mark must revert the in-memory brief to the durable brief.
+  let briefFault = null;
+  const briefRuntime = makeRuntime(
+    makeFixture({ turns: 10, resultChars: 12_000, contextWindow: 100_000, sessionId: "issue27-brief-rollback" }),
+    {
+      beforeAppend(customType) {
+        if (briefFault && customType === context.ACTIVE_CONTEXT_STATE_ENTRY) {
+          throw new Error(briefFault);
+        }
+      },
+    },
+  );
+  await startRuntime(briefRuntime);
+  await project(briefRuntime);
+  const pendingBeforeBrief = (await toolStatus(briefRuntime)).details.automatic.pendingFolds;
+  assert(pendingBeforeBrief.length >= 1, "expected at least one pending fold for brief/expand rollback test");
+  const targetPending = pendingBeforeBrief[0];
+  // First write a durable brief so targetPending is persisted in the durable state.
+  const initialDurableBrief = "Initial durable brief describing src/init.ts.";
+  await toolCall(briefRuntime, {
+    action: "brief",
+    id: targetPending.id,
+    brief: initialDurableBrief,
+  });
+  // Pin the pending fold's first entry so it stays protected during commitPendingMarks.
+  const pendingStateBeforePin = context.pendingMarks(materialized(briefRuntime));
+  const targetMark = pendingStateBeforePin.find((mark) => mark.id === targetPending.id);
+  assert(targetMark && targetMark.mark === "fold", "expected fold mark in durable state");
+  const firstRef = targetMark.parts.find((part) => part.kind === "raw")?.ref;
+  assert(firstRef, "expected raw ref in pending mark");
+  await toolCall(briefRuntime, { action: "pin", ids: [firstRef.entryId] });
+  // Failed `expand` of an unknown id must NOT strip the pinned pending mark via array aliasing.
+  await assert.rejects(
+    () => toolCall(briefRuntime, { action: "expand", id: "nonexistent-fold-id" }),
+    /Active-context fold nonexistent-fold-id is not present/,
+  );
+  const pendingAfterUnknownExpand = (await toolStatus(briefRuntime)).details.automatic.pendingFolds;
+  assert(pendingAfterUnknownExpand.some((item) => item.id === targetPending.id),
+    "failed expand mutated state.pendingMarks in place and removed a pinned pending mark");
+  // Now inject a state write failure into `brief` and confirm the brief reverts to durable text.
+  briefFault = "synthetic brief write failure";
+  await assert.rejects(
+    () => toolCall(briefRuntime, {
+      action: "brief",
+      id: targetPending.id,
+      brief: "Unpersisted replacement brief describing src/mod.ts.",
+    }),
+    /synthetic brief write failure/,
+  );
+  briefFault = null;
+  const pendingAfterFailedBrief = (await toolStatus(briefRuntime)).details.automatic.pendingFolds
+    .find((item) => item.id === targetPending.id);
+  assert.equal(pendingAfterFailedBrief?.brief, initialDurableBrief,
+    "failed brief leaked uncommitted brief text into live in-memory state");
+
+  return {
+    maxFolds: context.MAX_ACTIVE_FOLD_RECORDS,
+    maxStateBytes: context.MAX_ACTIVE_STATE_EVENT_BYTES,
+    checkpointBytes4800: checkpointBytes,
+    cappedAdmitted: capped.applied.length,
+    cappedRetained: capped.retained.length,
+    projectedDependentMarks: projectedCapped.pendingMarks.length,
+    refoldAtCapWorked: true,
+    stateRolledBackOnUserCommitFailure: true,
+    noReceiptOnFailedCommit: true,
+    manualRollbacksClean: true,
+    postSuspendMessageEndPersistAttempts,
+    deduplicatedSuspendEvents: suspends.length,
+  };
+}
+
+/**
+ * GATE 194 (issue #28): overflow rollback accepts Pi 1.12 recoverable-length stops
+ * (`stopReason: "length"`) alongside `stopReason: "error"`, accounts for Pi 1.x
+ * `_omitRecoveryAttempt` `context_edit` null replacements in `preStripHolds`, reports
+ * the real tail shape when refusing, and completes end-to-end rollback + retry in a
+ * real offline Pi 1.12 SDK session for both `length` and `error` stops.
+ */
+async function gateOverflowRollbackHandlesRecoverableLengthAndContextEdits() {
+  // 1. Unit checks for findOverflowErrorEntry, describeOverflowTail,
+  //    abandonedProjectedMessageCount, and rollbackNoticeText.
+  const userEntry = { type: "message", id: "u1", parentId: null, message: { role: "user", content: "hi" } };
+  const lengthAssistant = {
+    type: "message",
+    id: "a-len",
+    parentId: "u1",
+    message: { role: "assistant", stopReason: "length", content: [{ type: "text", text: "cut" }] },
+  };
+  const omitLength = { type: "context_edit", id: "ce1", parentId: "a-len", targetId: "a-len", replacement: null };
+  const lengthBranch = [userEntry, lengthAssistant, omitLength];
+  const foundLength = context.findOverflowErrorEntry(lengthBranch);
+  assert.deepEqual(foundLength, { id: "a-len", parentId: "u1", index: 1, stopReason: "length" });
+  assert.equal(
+    context.abandonedProjectedMessageCount(lengthBranch, foundLength.index, (entry) => entry?.type === "message" ? 1 : 0),
+    0,
+    "entry omitted by context_edit(null) must contribute 0 projected messages before branching",
+  );
+  assert.equal(context.preStripHolds({ sessionMessagesBefore: 1, sessionMessagesAfter: 1, errorEntryMessages: 0 }), true);
+  assert.equal(context.preStripHolds({ sessionMessagesBefore: 1, sessionMessagesAfter: 2, errorEntryMessages: 0 }), false);
+
+  // Also skips omitted trailing toolResult entries belonging to the failed assistant when
+  // _omitRecoveryAttempt omits both, and refuses unrelated trailing toolResults/custom_message/edits.
+  const lengthToolAssistant = {
+    type: "message",
+    id: "a-len-tool",
+    parentId: "u1",
+    message: {
+      role: "assistant",
+      stopReason: "length",
+      content: [{ type: "toolCall", id: "tc1", name: "read", arguments: {} }],
+    },
+  };
+  const omitLengthTool = { type: "context_edit", id: "ce1t", parentId: "a-len-tool", targetId: "a-len-tool", replacement: null };
+  const toolResultEntry = {
+    type: "message",
+    id: "tr1",
+    parentId: "a-len-tool",
+    message: { role: "toolResult", toolCallId: "tc1", content: [{ type: "text", text: "x" }] },
+  };
+  const omitToolResult = { type: "context_edit", id: "ce2", parentId: "ce1t", targetId: "tr1", replacement: null };
+  const omittedToolBranch = [userEntry, lengthToolAssistant, toolResultEntry, omitLengthTool, omitToolResult];
+  assert.deepEqual(
+    context.findOverflowErrorEntry(omittedToolBranch),
+    { id: "a-len-tool", parentId: "u1", index: 1, stopReason: "length" },
+  );
+  assert.equal(
+    context.abandonedProjectedMessageCount(omittedToolBranch, 1, (entry) => entry?.type === "message" ? 1 : 0),
+    0,
+  );
+  // Unrelated trailing custom_message must refuse rollback rather than silently dropping it.
+  const trailingCustomMessage = {
+    type: "custom_message",
+    id: "cm1",
+    parentId: "a-len",
+    customType: "ext-note",
+    content: "keep me",
+    display: true,
+    timestamp: 2,
+  };
+  assert.equal(context.findOverflowErrorEntry([userEntry, lengthAssistant, trailingCustomMessage, omitLength]), null);
+  assert.match(
+    context.describeOverflowTail([userEntry, lengthAssistant, trailingCustomMessage, omitLength]),
+    /custom_message/,
+  );
+  // Trailing context_edit targeting a surviving entry (u1) must refuse rollback rather than undoing it.
+  const editPrecedingUser = {
+    type: "context_edit",
+    id: "ce-user",
+    parentId: "a-len",
+    targetId: "u1",
+    replacement: { content: "edited user prompt" },
+  };
+  assert.equal(context.findOverflowErrorEntry([userEntry, lengthAssistant, editPrecedingUser, omitLength]), null);
+  assert.match(
+    context.describeOverflowTail([userEntry, lengthAssistant, editPrecedingUser, omitLength]),
+    /context_edit targeting u1/,
+  );
+  // unansweredToolCalls must respect context_edit(null) omitting a surviving toolResult.
+  const callAssistant = {
+    type: "message",
+    id: "a-call",
+    parentId: "u1",
+    message: {
+      role: "assistant",
+      stopReason: "toolUse",
+      content: [{ type: "toolCall", id: "surv-tc", name: "read", arguments: {} }],
+    },
+  };
+  const callResult = {
+    type: "message",
+    id: "tr-surv",
+    parentId: "a-call",
+    message: { role: "toolResult", toolCallId: "surv-tc", content: [{ type: "text", text: "ok" }] },
+  };
+  const omitCallResult = { type: "context_edit", id: "ce-tr", parentId: "tr-surv", targetId: "tr-surv", replacement: null };
+  const laterAssistant = {
+    type: "message",
+    id: "a-later",
+    parentId: "ce-tr",
+    message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "later" }] },
+  };
+  assert.deepEqual(context.unansweredToolCalls([userEntry, callAssistant, callResult]), []);
+  assert.deepEqual(context.unansweredToolCalls([userEntry, callAssistant, callResult, omitCallResult]), ["surv-tc"]);
+  assert.deepEqual(
+    context.unansweredToolCalls([userEntry, callAssistant, callResult, omitCallResult, laterAssistant]),
+    ["surv-tc"],
+    "a later assistant message must not clear an earlier unresolved toolCall",
+  );
+
+  // Un-omitted Pi 0.83 branch still expects a 1-message drop.
+  const legacyErrorEntry = {
+    type: "message",
+    id: "a-err",
+    parentId: "u1",
+    message: { role: "assistant", stopReason: "error", errorMessage: "prompt is too long", content: [] },
+  };
+  assert.equal(
+    context.abandonedProjectedMessageCount([userEntry, legacyErrorEntry], 1, (entry) => entry?.type === "message" ? 1 : 0),
+    1,
+  );
+
+  // Completed stop assistant is still refused, and describeOverflowTail names the actual tail.
+  const stopAssistant = {
+    type: "message",
+    id: "a-stop",
+    parentId: "u1",
+    message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] },
+  };
+  const stopTail = [userEntry, stopAssistant, { type: "custom", id: "c1", parentId: "a-stop", customType: "x", data: {} }];
+  assert.equal(context.findOverflowErrorEntry(stopTail), null);
+  const refusalDetail = context.describeOverflowTail(stopTail);
+  assert.match(refusalDetail, /assistant/);
+  assert.match(refusalDetail, /stopReason: stop/);
+  assert.match(refusalDetail, /a-stop/);
+  assert.match(refusalDetail, /\[custom\]/);
+
+  const lengthNotice = context.rollbackNoticeText({
+    brandNoun: "Acme",
+    toolName: "acme_context",
+    tokensRolledBack: 50,
+    entriesAbandoned: 2,
+    replayed: true,
+    replaySkipReason: null,
+    stopReason: "length",
+  });
+  assert.match(lengthNotice, /length limit/i);
+  assert.match(lengthNotice, /rolled the session back/);
+  assert.match(lengthNotice, /receipt.*result/i);
+
+  // 2. Real Pi 1.12.0 offline SDK end-to-end verification for BOTH `stopReason: "length"`
+  //    (recoverable length stop) and `stopReason: "error"` (explicit overflow rejection).
+  const sdk = await import("@earendil-works/pi-coding-agent");
+  const hostRequire = createRequire(import.meta.resolve("@earendil-works/pi-coding-agent"));
+  const hostAi = hostRequire.resolve.paths("@earendil-works/pi-ai")
+    .map((root) => join(root, "@earendil-works", "pi-ai", "dist", "compat.js"))
+    .find((path) => existsSync(path));
+  assert(hostAi, "the SDK overflow test requires the host pi-ai copy");
+  const { createAssistantMessageEventStream } = await import(pathToFileURL(hostAi));
+
+  const runSdkOverflowScenario = async (kind) => {
+    const directory = await mkdtemp(join(tmpdir(), `pi-fold-overflow-${kind}-`));
+    let session;
+    try {
+      const modelRuntime = await sdk.ModelRuntime.create({
+        authPath: join(directory, "auth.json"),
+        modelsPath: null,
+        modelsStorePath: join(directory, "models-store.json"),
+        allowModelNetwork: false,
+        refreshOnCreate: false,
+      });
+      const model = modelRuntime.getModel("openai", "gpt-4o");
+      assert(model && model.maxTokens > 1, "expected a real model descriptor with maxTokens > 1");
+      await modelRuntime.setRuntimeApiKey(model.provider, "offline-fixture-not-a-provider-key");
+      const settings = sdk.SettingsManager.inMemory({
+        compaction: { enabled: true },
+        retry: { enabled: false },
+        cacheWarming: { mode: "off" },
+      });
+      const loader = new sdk.DefaultResourceLoader({
+        cwd: directory,
+        agentDir: directory,
+        settingsManager: settings,
+        noExtensions: true,
+        noSkills: true,
+        noPromptTemplates: true,
+        noThemes: true,
+        noContextFiles: true,
+        additionalExtensionPaths: [join(projectRoot, "extensions", "index.js")],
+      });
+      await withHome(directory, () => loader.reload());
+      assert.deepEqual(loader.getExtensions().errors, []);
+      const manager = sdk.SessionManager.create(directory, directory);
+      const fixture = makeFixture({ turns: 15, resultChars: 12_000 });
+      const seedUsage = {
+        input: 50_000, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 50_010,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      };
+      for (const message of fixture.messages) {
+        manager.appendMessage(message.role === "assistant"
+          ? {
+            ...message,
+            usage: seedUsage,
+            provider: model.provider,
+            model: model.id,
+            api: model.api,
+            stopReason: message.stopReason ?? "stop",
+          }
+          : message);
+      }
+      const frames = [];
+      modelRuntime.streamSimple = (_model, wire) => {
+        frames.push(structuredClone(wire));
+        const firstAttempt = frames.length === 1;
+        const message = firstAttempt && kind === "length"
+          ? {
+            role: "assistant",
+            content: [{ type: "text", text: "Truncated." }],
+            stopReason: "length",
+            usage: {
+              input: 127_094, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 127_095,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+            provider: model.provider,
+            model: model.id,
+            api: model.api,
+            timestamp: Date.now(),
+          }
+          : firstAttempt
+            ? {
+              role: "assistant",
+              content: [],
+              stopReason: "error",
+              errorMessage: "This model's maximum context length is 128000 tokens. However, your messages resulted in 150000 tokens.",
+              usage: {
+                input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+              },
+              provider: model.provider,
+              model: model.id,
+              api: model.api,
+              timestamp: Date.now(),
+            }
+            : {
+              role: "assistant",
+              content: [{ type: "text", text: `Recovered after ${kind} rollback.` }],
+              stopReason: "stop",
+              usage: {
+                input: 12_000, output: 12, cacheRead: 0, cacheWrite: 0, totalTokens: 12_012,
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+              },
+              provider: model.provider,
+              model: model.id,
+              api: model.api,
+              timestamp: Date.now(),
+            };
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          if (message.stopReason === "error") stream.push({ type: "error", reason: "error", error: message });
+          else stream.push({ type: "done", reason: message.stopReason, message });
+          stream.end();
+        });
+        return stream;
+      };
+      ({ session } = await sdk.createAgentSession({
+        cwd: directory,
+        agentDir: directory,
+        modelRuntime,
+        model,
+        thinkingLevel: "off",
+        sessionManager: manager,
+        settingsManager: settings,
+        resourceLoader: loader,
+      }));
+      const errors = [];
+      await session.bindExtensions({ onError: (error) => errors.push(error) });
+      await session.prompt(`Trigger offline ${kind} overflow recovery.`);
+      await settle(64);
+
+      assert.equal(frames.length, 2,
+        `expected automatic retry after ${kind} rollback (got ${frames.length} frame(s))`);
+      assert.deepEqual(errors, [], `SDK extension errors during ${kind} rollback: ${JSON.stringify(errors)}`);
+      assert(!manager.getBranch().some((entry) => entry.type === "compaction"),
+        `native compaction ran on ${kind} overflow instead of pi-fold rollback`);
+      const events = manager.getBranch()
+        .filter((entry) => entry.type === "custom" && entry.customType === "pi-fold-context-event")
+        .map((entry) => entry.data);
+      const rollbackEvent = events.find((event) => event.kind === "context.rollback");
+      assert(rollbackEvent, `no context.rollback recorded for ${kind}`);
+      assert.equal(rollbackEvent.armed, true, `${kind} rollback was disarmed: ${rollbackEvent.disarm_reason}`);
+      assert.equal(rollbackEvent.replayed, true,
+        `${kind} rollback did not replay: ${rollbackEvent.replay_skip_reason}`);
+      assert.equal(rollbackEvent.replay_skip_reason, null);
+      assert.equal(rollbackEvent.disarm_reason, null);
+      assert.equal(rollbackEvent.stop_reason, kind);
+      assert(!manager.getBranch().some((entry) => entry.id === rollbackEvent.error_entry_id),
+        `rolled-back ${kind} assistant entry is still on the active branch`);
+      const recoveryEvent = events.find((event) => event.kind === "context.recovery");
+      assert(recoveryEvent && recoveryEvent.recovered === true,
+        `${kind} retry did not fold context into recovery: ${JSON.stringify(recoveryEvent)}`);
+      assert.equal(recoveryEvent.stop_reason, kind);
+      assert.equal(recoveryEvent.provider_status, kind === "length" ? null : 400,
+        `${kind} recovery misreported provider_status=${recoveryEvent.provider_status}`);
+      const recoveryReceipt = events.find((event) =>
+        event.kind === "context.receipt" && event.receipt_kind === "overflow-recovery");
+      assert(recoveryReceipt, `no overflow-recovery receipt recorded for ${kind}`);
+      if (kind === "length") {
+        assert.equal(recoveryReceipt.trigger, "recoverable-length");
+        assert(!/provider rejected/i.test(String(recoveryReceipt.note)),
+          `recoverable-length receipt fabricated a provider rejection: ${recoveryReceipt.note}`);
+      } else {
+        assert.equal(recoveryReceipt.trigger, "provider-rejection:400");
+      }
+      assert(JSON.stringify(frames[1]).includes("[pi-fold active-context fold "),
+        `${kind} retried frame carried no folded placeholders`);
+      assert(bytesOf(frames[1].messages) < bytesOf(frames[0].messages),
+        `${kind} retried frame was not smaller than the failed frame`);
+      assert.equal(events.filter((event) => event.kind === "context.suspend").length, 0,
+        `${kind} rollback suspended automatic folding`);
+      const beforeReload = context.materializeActiveContextState(manager.getBranch(), manager.getSessionId());
+      assert(beforeReload.folds.length > 0, `${kind} recovery persisted no folds`);
+      await session.reload();
+      const afterReload = context.materializeActiveContextState(manager.getBranch(), manager.getSessionId());
+      assert.deepEqual(afterReload, beforeReload, `${kind} recovery state drifted across reload`);
+      return {
+        frames: frames.length,
+        entriesAbandoned: rollbackEvent.entries_abandoned,
+        replayed: rollbackEvent.replayed,
+        recovered: recoveryEvent.recovered,
+        folds: beforeReload.folds.length,
+      };
+    } finally {
+      session?.dispose();
+      await rm(directory, { recursive: true, force: true });
+    }
+  };
+
+  const lengthSdk = await runSdkOverflowScenario("length");
+  const errorSdk = await runSdkOverflowScenario("error");
+
+  // 3. Real Pi 1.12 SDK edge cases:
+  //    (a) Auto-compaction OFF with recoverable-length stop (proves ctx.model getter is read
+  //        in noteOverflowAtMessageEnd and reports unclaimed overflow on agent_settled).
+  //    (b) Auto-compaction ON with a repeated recoverable-length stop (Pi suppresses a 2nd
+  //        recovery attempt; pi-fold reports the unclaimed second stop honestly).
+  //    (c) Trailing turn_end custom_message and context_edit on a surviving user message:
+  //        rollback refuses BEFORE moving the leaf so neither is abandoned.
+  const runSdkGuardScenario = async (mode) => {
+    const directory = await mkdtemp(join(tmpdir(), `pi-fold-overflow-guard-${mode}-`));
+    let session;
+    try {
+      const modelRuntime = await sdk.ModelRuntime.create({
+        authPath: join(directory, "auth.json"),
+        modelsPath: null,
+        modelsStorePath: join(directory, "models-store.json"),
+        allowModelNetwork: false,
+        refreshOnCreate: false,
+      });
+      const model = modelRuntime.getModel("openai", "gpt-4o");
+      await modelRuntime.setRuntimeApiKey(model.provider, "offline-fixture-not-a-provider-key");
+      const settings = sdk.SettingsManager.inMemory({
+        compaction: { enabled: mode !== "auto-off" },
+        retry: { enabled: false },
+        cacheWarming: { mode: "off" },
+      });
+      const factories = [];
+      if (mode === "trailing-custom-message" || mode === "trailing-user-edit") {
+        factories.push((extPi) => {
+          extPi.on("turn_end", (event, ctx) => {
+            if (event.message?.stopReason !== "length") return;
+            if (mode === "trailing-custom-message") {
+              return {
+                entries: [{
+                  type: "custom_message",
+                  customType: "boundary-note",
+                  content: "Boundary note that must survive.",
+                  display: true,
+                }],
+              };
+            }
+            const lastUser = [...ctx.sessionManager.getBranch()]
+              .reverse()
+              .find((entry) => entry.type === "message" && entry.message?.role === "user");
+            if (lastUser) {
+              return {
+                entries: [{
+                  type: "context_edit",
+                  targetId: lastUser.id,
+                  replacement: { content: "Edited user prompt that must survive." },
+                }],
+              };
+            }
+            return undefined;
+          });
+        });
+      }
+      const loader = new sdk.DefaultResourceLoader({
+        cwd: directory,
+        agentDir: directory,
+        settingsManager: settings,
+        noExtensions: true,
+        noSkills: true,
+        noPromptTemplates: true,
+        noThemes: true,
+        noContextFiles: true,
+        additionalExtensionPaths: [join(projectRoot, "extensions", "index.js")],
+        extensionFactories: factories,
+      });
+      await withHome(directory, () => loader.reload());
+      assert.deepEqual(loader.getExtensions().errors, []);
+      const manager = sdk.SessionManager.create(directory, directory);
+      const fixture = makeFixture({ turns: 15, resultChars: 12_000 });
+      const seedUsage = {
+        input: 50_000, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 50_010,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      };
+      for (const message of fixture.messages) {
+        manager.appendMessage(message.role === "assistant"
+          ? {
+            ...message,
+            usage: seedUsage,
+            provider: model.provider,
+            model: model.id,
+            api: model.api,
+            stopReason: message.stopReason ?? "stop",
+          }
+          : message);
+      }
+      const frames = [];
+      modelRuntime.streamSimple = (_model, wire) => {
+        frames.push(structuredClone(wire));
+        const message = {
+          role: "assistant",
+          content: [{ type: "text", text: `Truncated #${frames.length}.` }],
+          stopReason: "length",
+          usage: {
+            input: 127_094, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 127_095,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+          provider: model.provider,
+          model: model.id,
+          api: model.api,
+          timestamp: Date.now(),
+        };
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          stream.push({ type: "done", reason: "length", message });
+          stream.end();
+        });
+        return stream;
+      };
+      ({ session } = await sdk.createAgentSession({
+        cwd: directory,
+        agentDir: directory,
+        modelRuntime,
+        model,
+        thinkingLevel: "off",
+        sessionManager: manager,
+        settingsManager: settings,
+        resourceLoader: loader,
+      }));
+      const errors = [];
+      await session.bindExtensions({ onError: (error) => errors.push(error) });
+      await session.prompt(`Guard scenario ${mode}.`);
+      await settle(64);
+      assert.deepEqual(errors, [], `SDK errors in guard mode ${mode}: ${JSON.stringify(errors)}`);
+      const events = manager.getBranch()
+        .filter((entry) => entry.type === "custom" && entry.customType === "pi-fold-context-event")
+        .map((entry) => entry.data);
+      const rollbacks = events.filter((event) => event.kind === "context.rollback");
+      if (mode === "auto-off") {
+        assert.equal(frames.length, 1, "auto-off length stop retried unexpectedly");
+        assert.equal(rollbacks.length, 1, "auto-off recoverable-length stop emitted no refusal record");
+        assert.equal(rollbacks[0].trigger, "message_end");
+        assert.equal(rollbacks[0].armed, false);
+        assert.match(String(rollbacks[0].disarm_reason), /auto-compaction is off/);
+      } else if (mode === "repeated-length") {
+        assert.equal(frames.length, 2, "expected 1 automatic retry then stop on repeated length stop");
+        assert.equal(rollbacks.length, 2, `expected 1 rollback + 1 unclaimed refusal, got ${rollbacks.length}`);
+        assert.equal(rollbacks[0].armed, true);
+        assert.equal(rollbacks[1].trigger, "message_end");
+        assert.equal(rollbacks[1].armed, false);
+        assert.match(String(rollbacks[1].disarm_reason), /spent its recovery attempt/);
+      } else if (mode === "trailing-custom-message") {
+        assert.equal(frames.length, 1, "rollback proceeded despite unrelated trailing custom_message");
+        assert.equal(rollbacks.at(-1)?.trigger, "session_before_compact");
+        assert.equal(rollbacks.at(-1)?.armed, false);
+        assert.match(String(rollbacks.at(-1)?.disarm_reason), /custom_message/);
+        assert(manager.getBranch().some((entry) =>
+          entry.type === "custom_message" && entry.customType === "boundary-note"),
+        "trailing custom_message was abandoned by rollback");
+      } else if (mode === "trailing-user-edit") {
+        assert.equal(frames.length, 1, "rollback proceeded despite trailing context_edit on user message");
+        assert.equal(rollbacks.at(-1)?.trigger, "session_before_compact");
+        assert.equal(rollbacks.at(-1)?.armed, false);
+        assert.match(String(rollbacks.at(-1)?.disarm_reason), /context_edit targeting/);
+        const projected = manager.buildSessionContext().messages;
+        assert(projected.some((msg) => msg.role === "user" && msg.content === "Edited user prompt that must survive."),
+          "trailing context_edit on surviving user message was undone by rollback");
+      }
+      return { mode, frames: frames.length, rollbacks: rollbacks.length };
+    } finally {
+      session?.dispose();
+      await rm(directory, { recursive: true, force: true });
+    }
+  };
+
+  const guardAutoOff = await runSdkGuardScenario("auto-off");
+  const guardRepeated = await runSdkGuardScenario("repeated-length");
+  const guardCustomMessage = await runSdkGuardScenario("trailing-custom-message");
+  const guardUserEdit = await runSdkGuardScenario("trailing-user-edit");
+
+  // Earlier session_before_compact handler appending a context_edit to a surviving user
+  // message makes event.branchEntries stale; rollback must validate the LIVE branch and refuse.
+  const staleEventBuilt = makeFixture({ turns: 6, resultChars: 8_000, contextWindow: 100_000, sessionId: "issue28-stale-event" });
+  const staleEventRuntime = makeRuntime(staleEventBuilt);
+  await startRuntime(staleEventRuntime);
+  const survivingUser = staleEventRuntime.branch.find((entry) => entry.type === "message" && entry.message?.role === "user");
+  const staleFailed = staleEventRuntime.appendMessage({
+    role: "assistant",
+    stopReason: "length",
+    content: [{ type: "text", text: "cut" }],
+    timestamp: 9_100,
+  }, "stale-failed");
+  const staleEventSnapshot = [...staleEventRuntime.branch];
+  // Simulate an earlier session_before_compact handler mutating the live branch after Pi
+  // captured event.branchEntries.
+  staleEventRuntime.branch.push({
+    type: "context_edit",
+    id: "earlier-handler-edit",
+    parentId: staleFailed.id,
+    targetId: survivingUser.id,
+    replacement: { content: "Edited by earlier handler" },
+  });
+  const beforeStaleEvent = staleEventRuntime.appended.length;
+  await staleEventRuntime.handlers.get("session_before_compact")({
+    reason: "overflow",
+    willRetry: true,
+    branchEntries: staleEventSnapshot,
+    preparation: {},
+    signal: undefined,
+  }, staleEventRuntime.ctx);
+  await settle();
+  const staleRollback = contextEvents(staleEventRuntime, beforeStaleEvent)
+    .find((event) => event.kind === "context.rollback");
+  assert(staleRollback && staleRollback.armed === false,
+    "rollback trusted stale event.branchEntries instead of validating the live branch");
+  assert.match(String(staleRollback.disarm_reason), /context_edit targeting/);
+  assert(staleEventRuntime.branch.some((entry) => entry.id === "earlier-handler-edit"),
+    "rollback moved the leaf and abandoned the live context_edit");
+
+  // 4. Oversized unreclaimable projection with a pinned pending mark and an unanchored
+  //    measurement must break out of enforceProjectionBudget cleanly (no infinite loop).
+  const loopBuilt = makeFixture({ turns: 8, resultChars: 12_000, contextWindow: 40_000, sessionId: "issue28-no-loop" });
+  const loopRuntime = makeRuntime(loopBuilt, { providerInputBudget: 25_000 });
+  await startRuntime(loopRuntime);
+  await project(loopRuntime);
+  // Pin the first pending mark so at least one protected mark remains pending across commits.
+  const loopPending = (await toolStatus(loopRuntime)).details.automatic.pendingFolds;
+  assert(loopPending.length >= 1, "expected at least one pending fold in loop guard fixture");
+  await toolCall(loopRuntime, {
+    action: "brief",
+    id: loopPending[0].id,
+    brief: "Initial durable brief for loop guard fixture.",
+  });
+  const loopMark = context.pendingMarks(materialized(loopRuntime)).find((mark) => mark.id === loopPending[0].id);
+  const pinnedEntryId = loopMark?.parts?.find((part) => part.kind === "raw")?.ref?.entryId;
+  assert(pinnedEntryId, "expected raw entry ref on loop guard pending mark");
+  await toolCall(loopRuntime, { action: "pin", ids: [pinnedEntryId] });
+  // Append an oversized user message that cannot be folded so projection remains over budget.
+  loopRuntime.appendMessage({
+    role: "user",
+    content: "Z".repeat(160_000),
+    timestamp: 9_500,
+  }, "oversized-user");
+  await overflow(loopRuntime);
+  const loopBeforeRetry = loopRuntime.appended.length;
+  const loopProjected = await project(loopRuntime);
+  await settle();
+  assert(Array.isArray(loopProjected.messages) && loopProjected.messages.length > 0);
+  const loopRecovery = contextEvents(loopRuntime, loopBeforeRetry)
+    .find((event) => event.kind === "context.recovery");
+  assert(loopRecovery, "oversized recovery did not emit context.recovery");
+  assert.equal(loopRecovery.recovered, false);
+  assert(loopRecovery.attempts <= 3,
+    `enforceProjectionBudget spun for ${loopRecovery.attempts} attempts on unreclaimable projection`);
+
+  return {
+    unitChecks: true,
+    lengthSdk,
+    errorSdk,
+    guards: [guardAutoOff, guardRepeated, guardCustomMessage, guardUserEdit],
+    noLoopAttempts: loopRecovery.attempts,
   };
 }
 
@@ -20278,6 +21247,8 @@ const gates = [
   [190, "A foreign Symbol does not stop folding", gateForeignSymbolDoesNotStopFolding],
   [191, "A partial result says it is partial", gatePartialResultSaysItIsPartial],
   [192, "Anthropic thinking blocks drop on prefix mismatch", gateAnthropicThinkingBlockBinding],
+  [193, "Fold closure caps stay bounded and persist failures roll back", gateFoldClosurePersistenceBoundsAndRollback],
+  [194, "Overflow rollback handles Pi 1.12 recoverable-length and context_edit tails", gateOverflowRollbackHandlesRecoverableLengthAndContextEdits],
   [189, "The package entry is the whole deployment", gatePackageEntryIsTheWholeDeployment],
   [174, "A bounded delta run keeps the replay bounded", gateBoundedDeltaRun],
   [175, "A fold is proven once per replay", gateFoldProvenOncePerReplay],

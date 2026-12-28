@@ -690,17 +690,21 @@ export function createPiContextExperimentExtension(config) {
         // What Pi will let this request WRITE, which is not a constant and is not ours to
         // set: see PI_OUTPUT_BUDGET. Recorded on every request so the starved case is
         // visible in the ledger rather than inferred from an error rate afterwards.
-        // Close but not identical to Pi's own figure: this counts every string in the
-        // payload where Pi estimates over the message list, so the two disagree by the
-        // tool and system-prompt text. Far too small to matter against a 4,096-token latch
-        // whose defect case sat at 16, and erring high is the safe direction for a floor.
+        // Prefer the actual wire limit when Pi's adapter already attached it to the payload
+        // before `before_provider_request`, falling back to the descriptor arithmetic when
+        // an adapter omits it; still require the descriptor itself to declare both bounds.
+        const wireOutputBudget = [
+          event.payload?.max_output_tokens,
+          event.payload?.max_tokens,
+          event.payload?.max_completion_tokens,
+        ].find((value) => Number.isSafeInteger(value) && value > 0) ?? null;
         const outputBudgetTokens = Number.isSafeInteger(ctx.model?.contextWindow) &&
           Number.isSafeInteger(ctx.model?.maxTokens)
-          ? servedOutputBudget({
+          ? (wireOutputBudget ?? servedOutputBudget({
             contextWindow: ctx.model.contextWindow,
             contextChars: payloadChars,
             modelMaxTokens: ctx.model.maxTokens,
-          })
+          }))
           : null;
         const identity = {
           version: 1,

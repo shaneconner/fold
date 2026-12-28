@@ -66,8 +66,12 @@ export const STATE_DELTA_V2_KEYS = [
   "removeFoldIds", "expanded", "protected", "prepared", "stateSha256",
 ] as const;
 export const MAX_ACTIVE_FOLD_RECORD_BYTES = 256 * 1024;
-export const MAX_ACTIVE_STATE_EVENT_BYTES = 512 * 1024;
-export const MAX_ACTIVE_FOLD_RECORDS = 4_096;
+// Sized together for long sessions (issue #27): each fold ref in a checkpoint is ~116
+// bytes, so 65,536 fold refs (~7.6 MB) plus ordinary pending marks and clips fit within a
+// 16 MiB checkpoint; if a periodic checkpoint with large brief overrides still exceeds the
+// wire cap against a valid v2 base, `persist()` falls back to a delta rather than wedging.
+export const MAX_ACTIVE_STATE_EVENT_BYTES = 16 * 1024 * 1024;
+export const MAX_ACTIVE_FOLD_RECORDS = 65_536;
 
 /**
  * HOW MANY DELTAS MAY STAND BETWEEN CHECKPOINTS (2026-09-20).

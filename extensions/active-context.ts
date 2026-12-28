@@ -139,6 +139,7 @@ import {
 import type {
   ActiveContextSnapshot,
   ActiveContextState,
+  ActiveContextStateWireV2,
   ActiveContextThresholds,
   ActiveFold,
   ActiveContextToolAction,
@@ -225,12 +226,15 @@ import {
   mapActiveContext,
 } from "./lib/transcript.ts";
 import {
+  abandonedProjectedMessageCount,
+  describeOverflowTail,
   findOverflowErrorEntry,
   overflowEventShape,
   preStripHolds,
   probeRollbackSurfaces,
   rollbackNoticeText,
-  unansweredToolCalls,
+  unansweredToolCallsInMessages,
+  type OverflowStopReason,
 } from "./lib/rollback.ts";
 
 export type ProjectionReadingBasis = "anchored" | "rewritten" | "unmeasured" | "refused";
@@ -437,6 +441,7 @@ export function registerActiveContext(pi: any, options: {
     key: string;
     phase: string;
     message: string;
+    lastReportedMessage: string;
     firstFailedAt: number;
     attempts: 1;
     suppressedCallbacks: number;
@@ -580,7 +585,7 @@ export function registerActiveContext(pi: any, options: {
     commitsDelivered: 0,
     wallEpisodeOpen: false,
     recoveryAttempts: 0,
-    pendingRejection: null as { status: number; ordinal: number } | null,
+    pendingRejection: null as { status: number | null; ordinal: number; stopReason: OverflowStopReason } | null,
     restoreRevisionGap: false,
     lastRecovery: null as Record<string, unknown> | null,
     instrumentationQueue: Promise.resolve<void>(undefined),
@@ -590,10 +595,11 @@ export function registerActiveContext(pi: any, options: {
     probes: null as ReturnType<typeof probeRollbackSurfaces> | null,
     armed: false,
     classifier: null as ((message: unknown, contextWindow: number) => boolean) | null,
+    recoverableLengthClassifier: null as ((message: unknown, desiredMaxOutput: number) => boolean) | null,
     classifierSource: null as string | null,
     attempts: 0,
     last: null as Record<string, unknown> | null,
-    pendingOverflow: null as { at: number; entryId: string | null } | null,
+    pendingOverflow: null as { at: number; entryId: string | null; stopReason: OverflowStopReason } | null,
   };
 
   // EPHEMERAL PEEK (Build 4b): tool call ids whose peek asked for one-read
@@ -1673,9 +1679,24 @@ export function registerActiveContext(pi: any, options: {
       // session runs. A session that is already past the bound when this build first reads it
       // closes its run on this write, so it pays the long load once and never again.
       const runIsLong = persistence.deltasSinceCheckpoint >= MAX_DELTAS_BETWEEN_CHECKPOINTS;
-      const wire = persistence.persistedWireVersion === 2 && !runIsLong
-        ? makeStateDelta(persistence.persisted, next)
-        : makeStateCheckpoint(next);
+      let wire: ActiveContextStateWireV2;
+      if (persistence.persistedWireVersion === 2 && !runIsLong) {
+        wire = makeStateDelta(persistence.persisted, next);
+      } else if (persistence.persistedWireVersion === 2 && runIsLong && !persistence.forkCheckpointPending) {
+        try {
+          wire = makeStateCheckpoint(next);
+        } catch (error) {
+          if (!(error instanceof Error) || error.message !== "Active-context state event exceeds wire limit") {
+            throw error;
+          }
+          // Periodic checkpoint is a load-time optimization; when a session with a valid v2
+          // base grows past the single-checkpoint wire cap (e.g. many large brief overrides),
+          // fall back to a delta rather than wedging every subsequent durable write.
+          wire = makeStateDelta(persistence.persisted, next);
+        }
+      } else {
+        wire = makeStateCheckpoint(next);
+      }
       // THE WIRE CARRIES BOTH DIGESTS IT JUST DERIVED (2026-08-28). `makeStateDelta` writes
       // `baseStateSha256` from `persistence.persisted` and `stateSha256` from `next`, and
       // nothing mutates either state between that call and here, so re-hashing two whole
@@ -1948,6 +1969,12 @@ export function registerActiveContext(pi: any, options: {
     lastAutomaticAction: ladder.lastAutomaticAction,
     automaticFailure: ladder.automaticFailure ? clone(ladder.automaticFailure) : null,
     boundaryFailure: ladder.boundaryFailure,
+    receipts: curation.receipts.map((receipt) => ({ ...receipt })),
+    commitsDelivered: curation.commitsDelivered,
+    staleSince: foldBar.staleSince,
+    mutationsSinceHandoff: instrumentation.mutationsSinceHandoff,
+    lastMutationRequest: instrumentation.lastMutationRequest,
+    lastMutationTokens: instrumentation.lastMutationTokens,
   });
   const restoreTransient = (saved: ReturnType<typeof captureTransient>): void => {
     ladder.pendingManual = saved.pendingManual;
@@ -1956,6 +1983,12 @@ export function registerActiveContext(pi: any, options: {
     ladder.lastAutomaticAction = saved.lastAutomaticAction;
     ladder.automaticFailure = saved.automaticFailure;
     ladder.boundaryFailure = saved.boundaryFailure;
+    curation.receipts = saved.receipts;
+    curation.commitsDelivered = saved.commitsDelivered;
+    foldBar.staleSince = saved.staleSince;
+    instrumentation.mutationsSinceHandoff = saved.mutationsSinceHandoff;
+    instrumentation.lastMutationRequest = saved.lastMutationRequest;
+    instrumentation.lastMutationTokens = saved.lastMutationTokens;
   };
   const automaticOperationKey = (
     phase: string,
@@ -2011,7 +2044,8 @@ export function registerActiveContext(pi: any, options: {
     cancelPreparation();
     if (persistence.state?.prepared) persistence.state = clearPrepared(persistence.state);
     const firstFailure = !ladder.automaticFailure;
-    if (firstFailure || ladder.automaticFailure!.message !== message) {
+    const lastReported = ladder.automaticFailure?.lastReportedMessage ?? ladder.automaticFailure?.message;
+    if (firstFailure || lastReported !== message) {
       emit("context.suspend", {
         phase,
         error: message,
@@ -2030,6 +2064,7 @@ export function registerActiveContext(pi: any, options: {
       });
     }
     if (ladder.automaticFailure) {
+      ladder.automaticFailure.lastReportedMessage = message;
       ladder.automaticFailure.suppressedCallbacks = Math.min(
         Number.MAX_SAFE_INTEGER,
         ladder.automaticFailure.suppressedCallbacks + 1,
@@ -2040,6 +2075,7 @@ export function registerActiveContext(pi: any, options: {
       key,
       phase,
       message,
+      lastReportedMessage: message,
       firstFailedAt: Date.now(),
       attempts: 1,
       suppressedCallbacks: 0,
@@ -2574,6 +2610,10 @@ export function registerActiveContext(pi: any, options: {
       // the aim.
       const emergency = measured.over || rejected;
       if (emergency) curation.recoveryAttempts += 1;
+      const sizeTokensBefore = measured.sizeTokens;
+      const contextBytesBefore = persistence.state
+        ? pricedBytes(projectActiveContext(snapshot, persistence.state))
+        : bytes(reduced);
       let action: Record<string, unknown> | null = null;
       try {
         // The fence COMMITS. A mark moves no bytes, and the request it is holding is the
@@ -2587,9 +2627,11 @@ export function registerActiveContext(pi: any, options: {
         break;
       }
       if (!action || !persistence.state) break;
-      reducedAtLeastOnce = true;
+      const contextBytesAfter = pricedBytes(projectActiveContext(snapshot, persistence.state));
       reduced = projectWithAdvisory(snapshot);
       measured = projectionExceedsBudget(reduced, ctx);
+      if (contextBytesAfter >= contextBytesBefore && measured.sizeTokens >= sizeTokensBefore) break;
+      reducedAtLeastOnce = true;
       if (!measured.over && !measured.crowded) break;
     }
     if (reducedAtLeastOnce) {
@@ -2610,6 +2652,8 @@ export function registerActiveContext(pi: any, options: {
       };
     }
     if (rejected) {
+      const pending = curation.pendingRejection!;
+      const isLengthRecovery = pending.stopReason === "length";
       const overflowBefore = trigger.sizeTokens;
       const rejectedTokens = measurements.lastProjectedSizeTokens;
       const freedTokens = typeof rejectedTokens === "number"
@@ -2617,14 +2661,16 @@ export function registerActiveContext(pi: any, options: {
         : 0;
       const recovered = freedTokens > 0 && !measured.over;
       curation.lastRecovery = {
-        status: curation.pendingRejection?.status ?? null,
+        status: pending.status,
+        stopReason: pending.stopReason,
         attempts,
         estimatedTokensAfter: measured.sizeTokens,
         budgetTokens: measured.budgetTokens,
         recovered,
       };
       emit("context.recovery", {
-        provider_status: curation.pendingRejection?.status ?? null,
+        provider_status: pending.status,
+        stop_reason: pending.stopReason,
         attempts,
         tokens_before: overflowBefore,
         tokens_after: measured.sizeTokens,
@@ -2638,15 +2684,23 @@ export function registerActiveContext(pi: any, options: {
         loop_reduced: reducedAtLeastOnce,
         rollback_seq: typeof rollback.last?.seq === "number" ? rollback.last.seq : null,
       });
-      const unchangedNote = "The provider rejected the last request and this pass made it no smaller, so the " +
-        `rebuilt request is ${measured.tokens} estimated tokens against a ${measured.budgetTokens}-token ` +
-        "serving budget. Our own estimate says it fits; the provider already said otherwise about a request " +
-        "this size, so this is not a recovery. Fold or protect deliberately, or the next request meets the " +
-        "same rejection.";
+      const unchangedNote = isLengthRecovery
+        ? "The last response stopped early at a length limit and this pass made it no smaller, so the " +
+          `rebuilt request is ${measured.tokens} estimated tokens against a ${measured.budgetTokens}-token ` +
+          "serving budget. Our own estimate says it fits; the prior attempt still stopped early at this " +
+          "size, so this is not a recovery. Fold or protect deliberately, or the next request may hit " +
+          "the same limit."
+        : "The provider rejected the last request and this pass made it no smaller, so the " +
+          `rebuilt request is ${measured.tokens} estimated tokens against a ${measured.budgetTokens}-token ` +
+          "serving budget. Our own estimate says it fits; the provider already said otherwise about a request " +
+          "this size, so this is not a recovery. Fold or protect deliberately, or the next request meets the " +
+          "same rejection.";
       deliverReceipt(contextReceipt({
         kind: "overflow-recovery",
         ordinal: markOrdinal(snapshot),
-        trigger: `provider-rejection:${curation.pendingRejection?.status ?? "unknown"}`,
+        trigger: isLengthRecovery
+          ? "recoverable-length"
+          : `provider-rejection:${pending.status ?? "unknown"}`,
         freedTokens,
         occupancyBefore: typeof rejectedTokens === "number" ? rejectedTokens : overflowBefore,
         occupancyAfter: measured.sizeTokens,
@@ -2656,10 +2710,15 @@ export function registerActiveContext(pi: any, options: {
             "serving budget by our estimate. Available folds have been attempted; the retry is being sent, " +
             "and the provider will determine whether it fits. Recovery is not yet established."
           : recovered
-            ? "A rollback was required: the provider rejected the last request, which overfilled the serving " +
-              `budget at ${rejectedTokens} estimated tokens against ${measured.budgetTokens}. This pass ` +
-              `landed it at ${measured.sizeTokens} tokens. Nothing durable was written for it, and the request ` +
-              "was rebuilt inside the budget rather than dropped."
+            ? isLengthRecovery
+              ? "A rollback was required: the last response stopped early at a length limit under context " +
+                `pressure at ${rejectedTokens} estimated tokens against ${measured.budgetTokens}. This pass ` +
+                `landed it at ${measured.sizeTokens} tokens. Nothing durable was written for it, and the request ` +
+                "was rebuilt inside the budget rather than dropped."
+              : "A rollback was required: the provider rejected the last request, which overfilled the serving " +
+                `budget at ${rejectedTokens} estimated tokens against ${measured.budgetTokens}. This pass ` +
+                `landed it at ${measured.sizeTokens} tokens. Nothing durable was written for it, and the request ` +
+                "was rebuilt inside the budget rather than dropped."
             : unchangedNote,
       }));
       curation.pendingRejection = null;
@@ -2945,13 +3004,14 @@ export function registerActiveContext(pi: any, options: {
   const prepareAndCommitExplicit = async (input: {
     snapshot: ActiveContextSnapshot;
     candidate: FoldCandidate;
+    state?: ActiveContextState;
     brief?: string;
     briefProvenance?: "supplied" | "deterministic" | BriefProvenance;
     ctx: any;
     signal?: AbortSignal;
     maximumSourceChars?: number;
   }): Promise<{ preparedFold: PreparedFold; nextState: ActiveContextState }> => {
-    const baseState = persistence.state!;
+    const baseState = input.state ?? persistence.state!;
     const generationAtStart = lifecycle.generation;
     const sessionId = baseState.sessionId;
     const sourceChars = bytes(encodedFoldSource(input.snapshot, baseState, input.candidate.parts, input.candidate.kind));
@@ -2978,7 +3038,7 @@ export function registerActiveContext(pi: any, options: {
     const nextState = commitPreparedFold({
       prepared: preparedFold,
       snapshot: current,
-      state: persistence.state!,
+      state: input.state ?? persistence.state!,
       generation: generationAtStart,
     });
     const adoption = adoptDurableFoldRecords(nextState.folds, persistence.persistedFoldRecords);
@@ -3010,6 +3070,7 @@ export function registerActiveContext(pi: any, options: {
 
   const runCommitEpoch = async (
     snapshot: ActiveContextSnapshot,
+    ctx: any,
     trigger: string,
     topUp: boolean,
     waiverRatio: number | null = measurements.latestRatio,
@@ -3227,6 +3288,21 @@ export function registerActiveContext(pi: any, options: {
           clips: [...(result.state.clips ?? []), ...clipAdditions] } };
       }
     }
+    if (!result.applied.length && !clippedResults) {
+      persistence.state = result.state;
+      const atFoldLimit = result.state.folds.length >= MAX_ACTIVE_FOLD_RECORDS;
+      emit("context.commit", {
+        trigger,
+        deferred: true,
+        reason: atFoldLimit ? "fold-limit-reached" : "nothing-eligible",
+        applied_marks: 0,
+        pending_marks: pendingMarks(result.state).length,
+        unmarked_stale_spans: unmarkedRemainder(snapshot, result.state, projectionCharsPerToken()).spans,
+        ...(atFoldLimit ? { folds: result.state.folds.length, max_folds: MAX_ACTIVE_FOLD_RECORDS } : {}),
+        window_tokens: snapshot.contextWindow,
+      });
+      return null;
+    }
     // A RE-CUT SPAN ADOPTS ITS DURABLE RECORD (persistence.ts, adoptDurableFoldRecords):
     // a fold minted here under an id the store already holds, with the same source, takes
     // the record's bytes before the projection is measured, so the persist path finds
@@ -3359,14 +3435,14 @@ export function registerActiveContext(pi: any, options: {
       requestsSincePreviousCommit: instrumentation.requests - instrumentation.lastMutationRequest,
       instrumentation: ledgerSummary(instrumentation.ledger),
     };
-    // The receipt is the LAST statement of the commit, and stays that way: harness gate
-    // 54 reads a commit that reported applied marks and delivered no receipt as one that
-    // threw partway and left its folds in the stream and nowhere else. The rung used to
-    // write it because the rung used to own the epoch; the boundary owns it now.
+    // Persist BEFORE delivering the receipt, and keep the receipt as the LAST statement of
+    // the commit: harness gate 54 reads a commit with no receipt as one that threw partway,
+    // and persisting first ensures a failed durable write never advertises a rolled-back commit.
     ladder.lastAutomaticAction = { kind: "epoch-commit", foldIds: [], sourceIds: [], epoch };
     ladder.pendingContextNote =
       `A commit epoch applied ${result.applied.length} pending mark(s) in one rewrite; ` +
       "exact evidence remains expandable.";
+    await persist(ctx);
     noteAutomaticReceipt(snapshot, ladder.lastAutomaticAction, epoch);
     return epoch;
   };
@@ -3420,7 +3496,7 @@ export function registerActiveContext(pi: any, options: {
     operation: () => Promise<Record<string, unknown> | null>,
   ): Promise<Record<string, unknown> | null> => {
     const unmeasuredRecovery = phase === "restore-revision-gap" ||
-      (phase === "projection-budget" && curation.pendingRejection !== null && !measurements.lastProviderMeasurement);
+      (phase === "projection-budget" && curation.pendingRejection !== null);
     if (!persistence.state || (!unmeasuredRecovery && (!measurements.lastProviderMeasurement ||
         !durableProviderMeasurementMatches(measurements.lastProviderMeasurement)))) return null;
     if (ladder.automaticFailure) {
@@ -3438,7 +3514,6 @@ export function registerActiveContext(pi: any, options: {
     let action: Record<string, unknown> | null = null;
     try {
       action = await operation();
-      if (action) await persist(ctx);
       if (action) ladder.boundaryFailure = null;
       return action;
     } catch (error) {
@@ -3472,7 +3547,7 @@ export function registerActiveContext(pi: any, options: {
     trigger: string,
     waiverRatio: number | null,
   ): Promise<Record<string, unknown> | null> => queueAutomatic(
-    snapshot, waiverRatio ?? 1, ctx, trigger, () => runCommitEpoch(snapshot, trigger, true, waiverRatio),
+    snapshot, waiverRatio ?? 1, ctx, trigger, () => runCommitEpoch(snapshot, ctx, trigger, true, waiverRatio),
   );
   const projectionCandidates = (ctx: any): Array<Record<string, unknown>> => {
     if (lifecycle.shuttingDown || !persistence.state) return [];
@@ -3667,7 +3742,7 @@ export function registerActiveContext(pi: any, options: {
         }
         measurements.latestRatio = contextUsageRatio(observedMeasurement);
         if (durableProviderMeasurementMatches(observedMeasurement) && measurements.latestRatio !== null) {
-          measurementStateChanged = accountAnchoredMeasurement(observedMeasurement);
+          measurementStateChanged = !ladder.automaticFailure && accountAnchoredMeasurement(observedMeasurement);
           noteProjectionCalibration(observedMeasurement);
           noteProviderProjectionAnchor(observedMeasurement);
           measurements.lastProviderMeasurement = observedMeasurement;
@@ -3688,7 +3763,7 @@ export function registerActiveContext(pi: any, options: {
       } else {
         measurements.latestRatio = contextUsageRatio(measurements.lastProviderMeasurement);
       }
-      if (measurementStateChanged && persistence.state &&
+      if (!ladder.automaticFailure && measurementStateChanged && persistence.state &&
           persistence.persisted && !sameStateProjection(persistence.state, persistence.persisted)) {
         mutationAttempted = true;
         await persistThroughActionQueue(ctx);
@@ -3775,7 +3850,7 @@ export function registerActiveContext(pi: any, options: {
   pi.on("before_provider_request", (event: { payload: unknown }, ctx: any) => {
     const payload = ownValue(event, "payload");
     if (!isObjectRecord(payload)) return undefined;
-    const model = ownValue(ctx, "model");
+    const model = ctx?.model;
     if (ownValue(model, "api") !== "anthropic-messages") return undefined;
     const thinking = ownValue(payload, "thinking");
     if (!isObjectRecord(thinking) || ownValue(thinking, "type") === "disabled") return undefined;
@@ -3827,7 +3902,9 @@ export function registerActiveContext(pi: any, options: {
     if (!sessionIdentityStillValid(ctx, capturedSessionId, capturedGeneration) ||
         !durableProviderMeasurementMatches(measurement) ||
         measuredRatio === null) return;
-    const measurementStateChanged = accountAnchoredMeasurement(measurement);
+    const stateAtEntry = persistence.state ? clone(persistence.state) : null;
+    const persistedAtEntry = persistence.persisted;
+    const measurementStateChanged = !ladder.automaticFailure && accountAnchoredMeasurement(measurement);
     curation.recoveryAttempts = 0;
     curation.pendingRejection = null;
     noteWallInflow(measurement);
@@ -3836,16 +3913,30 @@ export function registerActiveContext(pi: any, options: {
     let snapshot: ActiveContextSnapshot;
     try { snapshot = authoritativeSnapshotFor(ctx); }
     catch {
+      if (persistence.persisted === persistedAtEntry && stateAtEntry &&
+          sessionIdentityStillValid(ctx, capturedSessionId, capturedGeneration)) {
+        persistence.state = stateAtEntry;
+      }
       updateStatus(ctx);
       return;
     }
     startPreparation(snapshot, measurements.latestRatio, ctx);
-    if (measurements.latestRatio >= hardFenceRatio(measurement, ctx) && ladder.preparing) await ladder.preparing.promise;
+    if (!ladder.automaticFailure && measurements.latestRatio >= hardFenceRatio(measurement, ctx) && ladder.preparing) {
+      await ladder.preparing.promise;
+    }
     if (!sessionIdentityStillValid(ctx, capturedSessionId, capturedGeneration) ||
         !durableProviderMeasurementMatches(measurement)) return;
-    if (measurementStateChanged && persistence.state && persistence.persisted &&
+    if (!ladder.automaticFailure && measurementStateChanged && persistence.state && persistence.persisted &&
         !sameStateProjection(persistence.state, persistence.persisted)) {
-      await persistThroughActionQueue(ctx);
+      try {
+        await persistThroughActionQueue(ctx);
+      } catch (error) {
+        if (persistence.persisted === persistedAtEntry && stateAtEntry &&
+            sessionIdentityStillValid(ctx, capturedSessionId, capturedGeneration)) {
+          persistence.state = stateAtEntry;
+        }
+        throw error;
+      }
     }
     updateStatus(ctx);
   };
@@ -3948,6 +4039,10 @@ export function registerActiveContext(pi: any, options: {
         const module = await import(specifier) as Record<string, unknown>;
         if (typeof module.isContextOverflow === "function") {
           rollback.classifier = module.isContextOverflow as (message: unknown, contextWindow: number) => boolean;
+          if (typeof module.isRecoverableLength === "function") {
+            rollback.recoverableLengthClassifier =
+              module.isRecoverableLength as (message: unknown, desiredMaxOutput: number) => boolean;
+          }
           rollback.classifierSource = specifier;
           return;
         }
@@ -3971,7 +4066,7 @@ export function registerActiveContext(pi: any, options: {
     }
   };
 
-  const refuseRollback = (reason: string, trigger: string, ctx: any): void => {
+  const refuseRollback = (reason: string, trigger: string, ctx: any, stopReason?: OverflowStopReason): void => {
     emit("context.rollback", {
       trigger,
       armed: false,
@@ -3988,45 +4083,63 @@ export function registerActiveContext(pi: any, options: {
       attempt_ordinal: rollback.attempts,
       probes_passed: rollback.probes ? rollback.probes.failures.length === 0 : false,
     });
+    const cause = stopReason === "length"
+      ? "a recoverable-length stop"
+      : "a provider input-overflow rejection";
     safeNotify(
       ctx,
-      `${brandNoun} could not roll back after a provider input-overflow rejection: ${reason}. ` +
+      `${brandNoun} could not roll back after ${cause}: ${reason}. ` +
       "The request was not retried.",
       "error",
     );
   };
 
   const noteOverflowAtMessageEnd = (message: unknown, ctx: any): void => {
-    if (!rollback.classifier || !message || typeof message !== "object") return;
+    if ((!rollback.classifier && !rollback.recoverableLengthClassifier) ||
+        !message || typeof message !== "object") return;
     const window = budgetWindowFor(ctx) ?? DEFAULT_CONTEXT_WINDOW;
-    let overflow = false;
-    try { overflow = rollback.classifier(message, window) === true; }
-    catch { return; }
-    if (!overflow) return;
-    rollback.pendingOverflow = { at: currentOrdinal(), entryId: null };
+    let stopReason: OverflowStopReason | null = null;
+    if (rollback.classifier) {
+      try {
+        if (rollback.classifier(message, window) === true) stopReason = "error";
+      } catch { }
+    }
+    if (!stopReason && rollback.recoverableLengthClassifier) {
+      const maxTokens = ownValue(ctx?.model, "maxTokens");
+      if (typeof maxTokens === "number" && Number.isFinite(maxTokens) && maxTokens > 0) {
+        try {
+          if (rollback.recoverableLengthClassifier(message, maxTokens) === true) stopReason = "length";
+        } catch { }
+      }
+    }
+    if (!stopReason) return;
+    rollback.pendingOverflow = { at: currentOrdinal(), entryId: null, stopReason };
   };
 
   const reportUnclaimedOverflow = (ctx: any): void => {
     if (!rollback.pendingOverflow) return;
+    const { stopReason } = rollback.pendingOverflow;
     rollback.pendingOverflow = null;
     rollback.attempts += 1;
     refuseRollback(
       "the overflow arrived without a compaction event, so pi never stripped the failed message from agent " +
-      "state and a tree rollback would leave the tree and agent state disagreeing (auto-compaction is off); " +
+      "state and a tree rollback would leave the tree and agent state disagreeing (auto-compaction is off " +
+      "or pi already spent its recovery attempt for this run); " +
       `use /${commandNames.fold} to commit eligible stale context, then retry explicitly`,
       "message_end",
       ctx,
+      stopReason,
     );
   };
 
-  const rebuiltMessageCount = (manager: Record<string, any>): number | null => {
+  const rebuiltMessages = (manager: Record<string, any>): unknown[] | null => {
     try {
       const rebuilt = manager.buildSessionContext?.();
-      return Array.isArray(rebuilt?.messages) ? rebuilt.messages.length : null;
+      return Array.isArray(rebuilt?.messages) ? rebuilt.messages : null;
     } catch { return null; }
   };
 
-  const recoverFromOverflow = (event: Record<string, unknown>, ctx: any): void => {
+  const recoverFromOverflow = (event: Record<string, unknown>, ctx: any): boolean => {
     rollback.attempts += 1;
     rollback.pendingOverflow = null;
     if (!rollback.armed) {
@@ -4035,50 +4148,63 @@ export function registerActiveContext(pi: any, options: {
         "session_before_compact",
         ctx,
       );
-      return;
+      return false;
     }
     const shape = overflowEventShape(event);
     if (!shape.ok) {
       refuseRollback(`the overflow event is missing ${shape.missing.join(", ")}`, "session_before_compact", ctx);
-      return;
-    }
-    const branchEntries = ownValue(event, "branchEntries");
-    const entries = Array.isArray(branchEntries) ? [...branchEntries] : [];
-    const errorEntry = findOverflowErrorEntry(entries);
-    if (!errorEntry) {
-      refuseRollback("the rejected assistant entry is not the branch tail", "session_before_compact", ctx);
-      return;
+      return false;
     }
     const manager = ctx.sessionManager as Record<string, any>;
+    const liveBranch = manager.getBranch?.();
+    const branchEntries = ownValue(event, "branchEntries");
+    const entries = Array.isArray(liveBranch)
+      ? [...liveBranch]
+      : Array.isArray(branchEntries) ? [...branchEntries] : [];
+    const errorEntry = findOverflowErrorEntry(entries);
+    if (!errorEntry) {
+      refuseRollback(describeOverflowTail(entries), "session_before_compact", ctx);
+      return false;
+    }
     const oldLeafId = manager.getLeafId();
-    const sessionMessagesBefore = rebuiltMessageCount(manager);
+    const sessionMessagesBefore = rebuiltMessages(manager);
     const abandoned = entries.slice(errorEntry.index);
     const rolledBackBytes = bytes(abandoned.flatMap((entry: any) => sessionEntryMessages(entry) ?? []));
     try {
       manager.appendLabelChange(errorEntry.id, `${entryTypePrefix} overflow rollback`);
     } catch (error) {
-      refuseRollback(`the lineage label failed (${String(error)})`, "session_before_compact", ctx);
-      return;
+      refuseRollback(`the lineage label failed (${String(error)})`, "session_before_compact", ctx, errorEntry.stopReason);
+      return false;
     }
     try {
       if (errorEntry.parentId === null) manager.resetLeaf();
       else manager.branch(errorEntry.parentId);
     } catch (error) {
-      refuseRollback(`the branch failed (${String(error)})`, "session_before_compact", ctx);
-      return;
+      refuseRollback(`the branch failed (${String(error)})`, "session_before_compact", ctx, errorEntry.stopReason);
+      return false;
     }
-    const errorEntryMessages = (sessionEntryMessages(entries[errorEntry.index]) ?? []).length;
-    const sessionMessagesAfter = rebuiltMessageCount(manager);
-    const holds = sessionMessagesBefore === null || sessionMessagesAfter === null ||
-      preStripHolds({ sessionMessagesBefore, sessionMessagesAfter, errorEntryMessages });
-    const unanswered = unansweredToolCalls(entries.slice(0, errorEntry.index));
+    const errorEntryMessages = abandonedProjectedMessageCount(
+      entries,
+      errorEntry.index,
+      (entry) => (sessionEntryMessages(entry) ?? []).length,
+    );
+    const sessionMessagesAfter = rebuiltMessages(manager);
     let replaySkipReason: string | null = null;
-    if (!holds) {
-      replaySkipReason = `the rolled-back window came back ${sessionMessagesAfter} messages against the ` +
-        `${(sessionMessagesBefore ?? 0) - errorEntryMessages} the rollback should have left`;
-    } else if (unanswered.length) {
-      replaySkipReason = `the rolled-back tail leaves ${unanswered.length} tool call(s) unanswered, and a user ` +
-        "turn after an unsatisfied tool call is a malformed transcript for every provider";
+    if (sessionMessagesBefore === null || sessionMessagesAfter === null) {
+      replaySkipReason = "the session manager could not rebuild the rolled-back context, so replay safety could not be verified";
+    } else if (!preStripHolds({
+      sessionMessagesBefore: sessionMessagesBefore.length,
+      sessionMessagesAfter: sessionMessagesAfter.length,
+      errorEntryMessages,
+    })) {
+      replaySkipReason = `the rolled-back window came back ${sessionMessagesAfter.length} messages against the ` +
+        `${sessionMessagesBefore.length - errorEntryMessages} the rollback should have left`;
+    } else {
+      const unanswered = unansweredToolCallsInMessages(sessionMessagesAfter);
+      if (unanswered.length) {
+        replaySkipReason = `the rolled-back tail leaves ${unanswered.length} tool call(s) unanswered, and a user ` +
+          "turn after an unsatisfied tool call is a malformed transcript for every provider";
+      }
     }
     const occupancyBefore = measurements.lastProviderMeasurement?.tokens ?? null;
     let notice = rollbackNoticeText({
@@ -4088,6 +4214,7 @@ export function registerActiveContext(pi: any, options: {
       entriesAbandoned: abandoned.length,
       replayed: replaySkipReason === null,
       replaySkipReason,
+      stopReason: errorEntry.stopReason,
     });
     let replayed = false;
     if (replaySkipReason === null) {
@@ -4109,6 +4236,7 @@ export function registerActiveContext(pi: any, options: {
       notice = rollbackNoticeText({
         brandNoun, toolName, tokensRolledBack: estimatedTokens(rolledBackBytes),
         entriesAbandoned: abandoned.length, replayed: false, replaySkipReason,
+        stopReason: errorEntry.stopReason,
       });
       safeNotify(ctx, notice, "warning");
     }
@@ -4117,6 +4245,7 @@ export function registerActiveContext(pi: any, options: {
       armed: true,
       disarm_reason: null,
       error_entry_id: errorEntry.id,
+      stop_reason: errorEntry.stopReason,
       old_leaf_id: typeof oldLeafId === "string" ? oldLeafId : null,
       new_leaf_id: errorEntry.parentId,
       entries_abandoned: abandoned.length,
@@ -4131,6 +4260,7 @@ export function registerActiveContext(pi: any, options: {
     rollback.last = {
       seq: record.seq,
       errorEntryId: errorEntry.id,
+      stopReason: errorEntry.stopReason,
       newLeafId: errorEntry.parentId,
       entriesAbandoned: abandoned.length,
       tokensRolledBack: estimatedTokens(rolledBackBytes),
@@ -4140,21 +4270,32 @@ export function registerActiveContext(pi: any, options: {
       attemptOrdinal: rollback.attempts,
     };
     load(ctx, true);
-    curation.pendingRejection = { status: 400, ordinal: currentOrdinal() };
+    curation.pendingRejection = {
+      status: errorEntry.stopReason === "length" ? null : 400,
+      ordinal: currentOrdinal(),
+      stopReason: errorEntry.stopReason,
+    };
+    return true;
   };
 
   pi.on("session_before_compact", async (event: Record<string, unknown>, ctx: any) => {
     const reason = ownValue(event, "reason");
     if (reason === "overflow" && ownValue(event, "willRetry") === true) {
+      let rolledBack = false;
+      try { rolledBack = recoverFromOverflow(event, ctx); }
+      catch (error) { suspendAutomatic(error, "overflow-rollback", ctx); }
+      const cause = rolledBack && rollback.last?.stopReason === "length"
+        ? "recoverable-length stop"
+        : "provider input overflow";
       nativeCompaction.lastThresholdDecision = {
         handled: true,
-        retry: true,
-        reason: `provider input overflow; ${contextBrand(brandNoun)} rolled the session tree back instead`,
+        retry: rolledBack && Boolean(rollback.last?.replayed),
+        reason: rolledBack
+          ? `${cause}; ${contextBrand(brandNoun)} rolled the session tree back instead`
+          : `${cause}; ${contextBrand(brandNoun)} refused rollback and blocked lossy compaction`,
         compactionReason: reason,
         nativeCompactionCompleted: false,
       };
-      try { recoverFromOverflow(event, ctx); }
-      catch (error) { suspendAutomatic(error, "overflow-rollback", ctx); }
       try { updateStatus(ctx); } catch { }
       return { cancel: true };
     }
@@ -4339,18 +4480,19 @@ export function registerActiveContext(pi: any, options: {
     expand: boolean,
     ctx: any,
   ): Promise<unknown[]> => {
+    let workingState = persistence.state!;
     let epochApplied: unknown[] = [];
-    if (expand && pendingMarks(persistence.state!).length) {
+    if (expand && pendingMarks(workingState).length) {
       const result = await commitPendingMarks({
         snapshot,
-        state: persistence.state!,
+        state: workingState,
         generation: lifecycle.generation,
         retainIneligible: true,
       });
-      persistence.state = result.state;
+      workingState = result.state;
       epochApplied = result.applied;
     }
-    const expanding = requireActiveFold(snapshot, persistence.state!, id);
+    const expanding = requireActiveFold(snapshot, workingState, id);
     if (expand) {
       admit({
         action: "expand",
@@ -4360,7 +4502,7 @@ export function registerActiveContext(pi: any, options: {
         children: childFoldIds(expanding),
       });
     }
-    let next = setFoldProjectionState(persistence.state!, id, expand ? "expanded" : "folded");
+    let next = setFoldProjectionState(workingState, id, expand ? "expanded" : "folded");
     if (expand) next = withExpandLease(next, id);
     else {
       const leases = { ...next.leases };
@@ -4806,9 +4948,9 @@ export function registerActiveContext(pi: any, options: {
           ...(Object.keys(briefs).length ? { briefs } : {}),
         };
         if (!Object.keys(briefs).length) delete flattened.briefs;
-        persistence.state = flattened;
+        let workingState: ActiveContextState = flattened;
         const supplied = typeof params.brief === "string" && params.brief.trim() ? params.brief : undefined;
-        const recut = manualFoldCandidate(snapshot, persistence.state, snapped.ids, { allowProtected: true });
+        const recut = manualFoldCandidate(snapshot, workingState, snapped.ids, { allowProtected: true });
         const created: Array<Record<string, unknown>> = [];
         const correctedBriefs: Record<string, string> = {};
         // Re-cut whole, for the same reason a mark is taken whole: the agent named this
@@ -4821,10 +4963,11 @@ export function registerActiveContext(pi: any, options: {
             // were validated when they were first accepted, and re-judging them as a
             // fresh agent submission would refuse a deterministic or composed brief
             // against the agent's reserve.
-            snapshot, candidate: part, brief: durable ? durable.fold.brief : supplied,
+            snapshot, candidate: part, state: workingState,
+            brief: durable ? durable.fold.brief : supplied,
             briefProvenance: durable ? durable.fold.provenance : undefined, ctx, signal,
           });
-          persistence.state = nextState;
+          workingState = nextState;
           if (durable && supplied) correctedBriefs[preparedFold.id] = supplied;
           created.push({
             id: preparedFold.id,
@@ -4833,12 +4976,12 @@ export function registerActiveContext(pi: any, options: {
           });
         }
         if (Object.keys(correctedBriefs).length) {
-          persistence.state = {
-            ...persistence.state,
-            briefs: { ...(persistence.state.briefs ?? {}), ...correctedBriefs },
+          workingState = {
+            ...workingState,
+            briefs: { ...(workingState.briefs ?? {}), ...correctedBriefs },
           };
         }
-        await persistManual(persistence.state, ctx);
+        await persistManual(workingState, ctx);
         updateStatus(ctx);
         return toolPayload({
           version: 1,
@@ -4977,7 +5120,6 @@ export function registerActiveContext(pi: any, options: {
           ? { ...mark, brief: text, briefProvenance: { kind: "supplied" as const } }
           : mark),
       };
-      persistence.state = nextState;
       await persistManual(nextState, ctx);
       updateStatus(ctx);
       emit("context.brief", { id, chars: text.length, origin: "agent" });
@@ -5102,16 +5244,36 @@ export function registerActiveContext(pi: any, options: {
           ? estimatedTokens(pricedBytes(projectActiveContext(snapshot, persistence.state!))) / capacity.budgetTokens
           : 0);
         const topUp = Boolean(curation.restoreRevisionGap) || estimatedOccupancy >= thresholds.maxTarget;
-        const committed = await runCommitEpoch(snapshot, "user-command", topUp, measurements.latestRatio, true);
+        const stateAtEntry = clone(persistence.state!);
+        const persistedAtEntry = persistence.persisted;
+        const recordsAtEntry = persistence.persistedFoldRecords.size;
+        const transientAtEntry = captureTransient();
+        const generationAtEntry = lifecycle.generation;
+        let committed: Record<string, unknown> | null = null;
         // Until this lands the epoch's folds are in the event stream and nowhere else.
         // Swallowing the failure here announced a commit that does not exist and left the
         // session computing folds it would keep throwing away, which is the dead session
-        // gate 122 was built for, reached through the user's own command instead.
+        // gate 122 was built for, reached through the user's own command instead. Rolling
+        // back uncommitted in-memory state keeps the closure aligned with durable state.
         try {
-          await persist(ctx);
+          committed = await runCommitEpoch(snapshot, ctx, "user-command", topUp, measurements.latestRatio, true);
           if (committed) curation.restoreRevisionGap = false;
+          else await persist(ctx);
         } catch (error) {
-          suspendAutomatic(error, "user-command", ctx);
+          const stateCommitted = persistence.persisted !== persistedAtEntry;
+          const recordOnly = !stateCommitted && persistence.persistedFoldRecords.size > recordsAtEntry;
+          if (!stateCommitted && sessionIdentityStillValid(ctx, stateAtEntry.sessionId, generationAtEntry)) {
+            persistence.state = stateAtEntry;
+            restoreTransient(transientAtEntry);
+          }
+          const disposition = stateCommitted ? "state-committed" : recordOnly ? "record-only" : "none";
+          suspendAutomatic(
+            error,
+            "user-command",
+            ctx,
+            automaticOperationKey("user-command", snapshot, measurements.latestRatio),
+            disposition,
+          );
           updateStatus(ctx);
           throw error;
         }
@@ -5140,8 +5302,8 @@ export function registerActiveContext(pi: any, options: {
       }
       const candidate = manualFoldCandidate(snapshot, persistence.state!, ids);
       if (!candidate) throw new Error("No exact stale rescue span is currently eligible");
-      const stateBefore = persistence.state!;
-      const persistedBefore = persistence.persisted ? clone(persistence.persisted) : null;
+      const stateBefore = clone(persistence.state!);
+      const persistedBefore = persistence.persisted;
       const generationBefore = lifecycle.generation;
       const { preparedFold, nextState } = await prepareAndCommitExplicit({
         snapshot,
@@ -5156,9 +5318,9 @@ export function registerActiveContext(pi: any, options: {
       persistence.state = nextState;
       try { await persist(ctx); }
       catch (error) {
-        if (sessionIdentityStillValid(ctx, stateBefore.sessionId, generationBefore)) {
+        if (persistence.persisted === persistedBefore &&
+            sessionIdentityStillValid(ctx, stateBefore.sessionId, generationBefore)) {
           persistence.state = stateBefore;
-          persistence.persisted = persistedBefore;
         }
         throw error;
       }

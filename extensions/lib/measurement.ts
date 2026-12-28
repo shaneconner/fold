@@ -32,6 +32,7 @@ import type {
   ActiveContextState,
   ActiveFold,
   MappedMessage,
+  PendingMark,
 } from "./policy.ts";
 
 export { protectionSha256, topologySha256 } from "./persistence.ts";
@@ -356,11 +357,29 @@ export function persistenceProjection(state: ActiveContextState, snapshot: Activ
     leases: Object.fromEntries(Object.entries(state.leases)
       .filter(([id]) => retained.has(id))),
   };
-  const survivingMarks = (state.pendingMarks ?? []).filter((mark) => mark.mark === "refold"
-    ? retained.has(mark.id)
-    : mark.parts.every((part) => part.kind === "raw"
-      ? mapped.has(objectRefKey(part.ref))
-      : retained.has(part.foldId)));
+  const rawMarks = state.pendingMarks ?? [];
+  let survivingMarks: PendingMark[] = [];
+  if (rawMarks.length) {
+    const survivingMarkIds = new Set<string>();
+    const markSurvives = (mark: PendingMark): boolean => {
+      if (mark.mark === "refold") return retained.has(mark.id);
+      return mark.parts.every((part) => part.kind === "raw"
+        ? mapped.has(objectRefKey(part.ref))
+        : retained.has(part.foldId) || survivingMarkIds.has(part.foldId));
+    };
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const mark of rawMarks) {
+        if (mark.mark !== "fold" || survivingMarkIds.has(mark.id)) continue;
+        if (markSurvives(mark)) {
+          survivingMarkIds.add(mark.id);
+          changed = true;
+        }
+      }
+    }
+    survivingMarks = rawMarks.filter(markSurvives);
+  }
   if (survivingMarks.length) projected.pendingMarks = clone(survivingMarks);
   else delete projected.pendingMarks;
   delete projected.pinnedPeeks;

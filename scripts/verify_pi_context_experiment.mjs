@@ -3644,8 +3644,9 @@ try {
 // descriptor that declares 128,000. Both are deleted here and neither may return.
 //
 // The larger defect is that Pi sends a ceiling whether or not a caller sets one, derived
-// per request as `contextWindow - estimate - 4096`, floored at 1, then raised to the API's
-// own minimum of 16. The pinned descriptor declares `contextWindow: 272000`, which its own
+// per request by `clampMaxTokensToContext` (15% ratio margin floored at 4,096 with a
+// 32,768-token plateau when the fixed 4,096 margin still fits), floored at 1, then raised
+// to the API's own minimum of 16. The pinned descriptor declares `contextWindow: 272000`, which its own
 // cost table shows is a PRICING boundary (`inputTokensAbove: 272000`) while the provider
 // was measured accepting 339,689. Sol-20260811 rep 2 set its serving budget from the
 // measured capacity, ran occupancy past 300k, and sent 56 of 141 requests with
@@ -3672,12 +3673,17 @@ try {
   // budget the ledger reports.
   assert(piOptions.includes(`const CONTEXT_SAFETY_TOKENS = ${PI_OUTPUT_BUDGET.safetyTokens}`),
     "Pi's context safety reserve moved; PI_OUTPUT_BUDGET.safetyTokens no longer describes it");
+  assert(piOptions.includes(`const CONTEXT_SAFETY_RATIO = ${PI_OUTPUT_BUDGET.safetyRatio}`),
+    "Pi's context safety ratio moved; PI_OUTPUT_BUDGET.safetyRatio no longer describes it");
+  assert(piOptions.includes(`const MIN_OUTPUT_WITH_RATIO_MARGIN = ${PI_OUTPUT_BUDGET.minOutputWithRatioMargin}`),
+    "Pi's ratio-margin output floor moved; PI_OUTPUT_BUDGET.minOutputWithRatioMargin no longer describes it");
   assert(piEstimate.includes(`const CHARS_PER_TOKEN = ${PI_OUTPUT_BUDGET.charsPerToken}`),
     "Pi's token estimator divisor moved; PI_OUTPUT_BUDGET.charsPerToken no longer describes it");
   assert(piResponses.includes(`const OPENAI_RESPONSES_MIN_OUTPUT_TOKENS = ${PI_OUTPUT_BUDGET.apiFloorTokens}`),
     "the Responses API output floor moved; PI_OUTPUT_BUDGET.apiFloorTokens no longer describes it");
-  assert(piOptions.includes("model.contextWindow - estimateContextTokens(context).tokens - CONTEXT_SAFETY_TOKENS"),
-    "Pi no longer derives the output budget by subtraction; servedOutputBudget must be re-read against it");
+  assert(piOptions.includes("model.contextWindow - input - margin") &&
+    piOptions.includes("model.contextWindow - input - CONTEXT_SAFETY_TOKENS"),
+  "Pi no longer derives the output budget by subtraction; servedOutputBudget must be re-read against it");
   assert(piOptions.includes("options?.maxTokens ?? model.maxTokens"),
     "Pi no longer falls back to the descriptor's own maximum; the no-ceiling posture must be re-examined");
 
@@ -3685,17 +3691,27 @@ try {
   // what the window has left; a request past the declared window gets the API floor.
   const WINDOW = 272_000, DECLARED_MAX = 128_000;
   const roomy = servedOutputBudget(
-    { contextWindow: WINDOW, contextChars: 100_000 * 4, modelMaxTokens: DECLARED_MAX });
+    { contextWindow: WINDOW, contextChars: 100_000 * PI_OUTPUT_BUDGET.charsPerToken, modelMaxTokens: DECLARED_MAX });
   assert.equal(roomy, DECLARED_MAX,
     "a request with room to spare must be served the descriptor's own maximum");
   const squeezed = servedOutputBudget(
-    { contextWindow: WINDOW, contextChars: 200_000 * 4, modelMaxTokens: DECLARED_MAX });
-  assert.equal(squeezed, WINDOW - 200_000 - PI_OUTPUT_BUDGET.safetyTokens,
+    { contextWindow: WINDOW, contextChars: 200_000 * PI_OUTPUT_BUDGET.charsPerToken, modelMaxTokens: DECLARED_MAX });
+  const squeezedMargin = Math.max(
+    PI_OUTPUT_BUDGET.safetyTokens,
+    Math.ceil(200_000 * PI_OUTPUT_BUDGET.safetyRatio),
+  );
+  assert.equal(squeezed, WINDOW - 200_000 - squeezedMargin,
     "once the window has less left than the descriptor allows, the remainder is what is served");
   assert(squeezed < DECLARED_MAX,
     "the squeezed case must actually be squeezed or it repeats the roomy one");
+  // The ratio-margin plateau: at 220k input, the 15% ratio margin leaves 19,000 (< 32,768),
+  // while the fixed 4,096 margin still leaves 47,904 (>= 32,768), so Pi clamps to 32,768.
+  const plateau = servedOutputBudget(
+    { contextWindow: WINDOW, contextChars: 220_000 * PI_OUTPUT_BUDGET.charsPerToken, modelMaxTokens: DECLARED_MAX });
+  assert.equal(plateau, PI_OUTPUT_BUDGET.minOutputWithRatioMargin,
+    "when the 15% ratio margin drops below the floor while the fixed margin fits, Pi clamps to 32,768");
   const starved = servedOutputBudget(
-    { contextWindow: WINDOW, contextChars: 320_000 * 4, modelMaxTokens: DECLARED_MAX });
+    { contextWindow: WINDOW, contextChars: 320_000 * PI_OUTPUT_BUDGET.charsPerToken, modelMaxTokens: DECLARED_MAX });
   assert.equal(starved, PI_OUTPUT_BUDGET.apiFloorTokens,
     "a request past the declared window must be served the API floor, which is the rep-2 defect");
   assert(starved < PI_OUTPUT_BUDGET.latchBelowTokens,
@@ -3704,7 +3720,11 @@ try {
   // below this occupancy the budget is whole, above it the window starts eating the answer.
   const crossover = WINDOW - PI_OUTPUT_BUDGET.safetyTokens - PI_OUTPUT_BUDGET.latchBelowTokens;
   assert.equal(
-    servedOutputBudget({ contextWindow: WINDOW, contextChars: crossover * 4, modelMaxTokens: DECLARED_MAX }),
+    servedOutputBudget({
+      contextWindow: WINDOW,
+      contextChars: crossover * PI_OUTPUT_BUDGET.charsPerToken,
+      modelMaxTokens: DECLARED_MAX,
+    }),
     PI_OUTPUT_BUDGET.latchBelowTokens,
     "the latch threshold does not sit where the arithmetic puts it");
 

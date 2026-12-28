@@ -129,8 +129,8 @@ export const EXPERIMENT_DEFAULT_GUIDED_CURATION = false;
 //
 // All of that measured the wrong wall (2026-08-11). What the wire will ACCEPT is not what
 // the session can USE, because Pi meters the answer against the descriptor rather than
-// against the wire: it derives `max_output_tokens` per request as
-// `contextWindow - estimate - 4096` (see PI_OUTPUT_BUDGET). Both deployments declare a
+// against the wire: it derives `max_output_tokens` per request through
+// `clampMaxTokensToContext` (see PI_OUTPUT_BUDGET). Both deployments declare a
 // 272,000 window, so past roughly 252,000 tokens of occupancy the subtraction starts
 // eating the reply, and past roughly 268,000 it collapses to the API's 16-token floor.
 // Sol-20260811 rep 2 ran against 383,616, did exactly what it was told, and sent 40
@@ -197,10 +197,12 @@ export const EXPERIMENT_PROVIDER_RETRY = Object.freeze({
 });
 
 // Pi derives the output budget per request rather than sending the model's own maximum:
-// pi-ai `api/simple-options.js` computes `contextWindow - estimateContextTokens - 4096`,
-// floors it at 1, takes the min against the caller's ceiling, and `api/openai-responses.js`
-// then raises the result to the API's own minimum of 16 before sending it as
-// `max_output_tokens`. `utils/estimate.js` does the estimate at four chars per token.
+// pi-ai `api/simple-options.js` (`clampMaxTokensToContext`) subtracts a safety margin
+// (`max(4096, ceil(input * 0.15))`, keeping at least 32,768 when the fixed 4,096 margin
+// still leaves room), floors it at 1, takes the min against the caller's ceiling, and
+// `api/openai-responses.js` raises the result to the API's own minimum of 16 before
+// sending it as `max_output_tokens`. `utils/estimate.js` estimates text at 3.5 chars per
+// token (since Pi 1.4; previously 4).
 //
 // The consequence is the defect that ruined rep 2 of sol-20260811. That descriptor declares
 // `contextWindow: 272000`, which is a PRICING tier boundary, not capacity: its own cost
@@ -214,10 +216,14 @@ export const EXPERIMENT_PROVIDER_RETRY = Object.freeze({
 // So the arithmetic is reproduced here, and a run whose own thresholds drive it into the
 // starved zone says so at the first request rather than at the seal.
 export const PI_OUTPUT_BUDGET = Object.freeze({
-  /** pi-ai `utils/estimate.js` CHARS_PER_TOKEN. */
-  charsPerToken: 4,
+  /** pi-ai `utils/estimate.js` CHARS_PER_TOKEN (3.5 since Pi 1.4). */
+  charsPerToken: 3.5,
   /** pi-ai `api/simple-options.js` CONTEXT_SAFETY_TOKENS. */
   safetyTokens: 4_096,
+  /** pi-ai `api/simple-options.js` CONTEXT_SAFETY_RATIO. */
+  safetyRatio: 0.15,
+  /** pi-ai `api/simple-options.js` MIN_OUTPUT_WITH_RATIO_MARGIN. */
+  minOutputWithRatioMargin: 32_768,
   /** pi-ai `api/openai-responses.js` OPENAI_RESPONSES_MIN_OUTPUT_TOKENS. */
   apiFloorTokens: 16,
   /**
@@ -306,8 +312,15 @@ export function compactionTriggerShare(mode) {
 
 export function servedOutputBudget({ contextWindow, contextChars, modelMaxTokens }) {
   const estimate = Math.ceil(contextChars / PI_OUTPUT_BUDGET.charsPerToken);
-  const available = contextWindow - estimate - PI_OUTPUT_BUDGET.safetyTokens;
-  const clamped = Math.min(modelMaxTokens, Math.max(1, available));
+  const margin = Math.max(PI_OUTPUT_BUDGET.safetyTokens, Math.ceil(estimate * PI_OUTPUT_BUDGET.safetyRatio));
+  let room = contextWindow - estimate - margin;
+  if (room < PI_OUTPUT_BUDGET.minOutputWithRatioMargin) {
+    room = Math.min(
+      PI_OUTPUT_BUDGET.minOutputWithRatioMargin,
+      contextWindow - estimate - PI_OUTPUT_BUDGET.safetyTokens,
+    );
+  }
+  const clamped = Math.min(modelMaxTokens, Math.max(1, room));
   return Math.max(clamped, PI_OUTPUT_BUDGET.apiFloorTokens);
 }
 
