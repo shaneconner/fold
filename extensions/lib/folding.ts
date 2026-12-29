@@ -1547,6 +1547,11 @@ const HISTORY_METADATA_KEYS = new Set([
   "timestamp", "toolCallId", "toolName", "isError",
 ]);
 
+function isJsonOmittedValue(value: unknown): boolean {
+  const kind = typeof value;
+  return kind === "undefined" || kind === "function" || kind === "symbol";
+}
+
 function historyBlock(block: unknown, counter: { thinking: number }): string | null {
   if (typeof block === "string") return block;
   const type = ownValue(block, "type");
@@ -1561,17 +1566,17 @@ function historyBlock(block: unknown, counter: { thinking: number }): string | n
     const args = ownValue(block, "arguments");
     return `[tool call: ${typeof name === "string" ? name : "unknown"}` +
       `${typeof id === "string" ? ` (${id})` : ""}]\n` +
-      (args === undefined ? "" : stableStringify(args));
+      (isJsonOmittedValue(args) ? "" : stableStringify(args));
   }
   if (type === "image") {
     const mime = ownValue(block, "mimeType");
     return `[image${typeof mime === "string" ? `: ${mime}` : ""}; expand restores it]`;
   }
-  return stableStringify(block);
+  return isJsonOmittedValue(block) ? "null" : stableStringify(block);
 }
 
 function historyContent(content: unknown, counter: { thinking: number }): string {
-  if (content === undefined || content === null) return "";
+  if (content === null || isJsonOmittedValue(content)) return "";
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return stableStringify(content);
   return content.map((block) => historyBlock(block, counter))
@@ -1589,7 +1594,9 @@ export function renderHistoryText(messages: readonly unknown[]): {
 } {
   const counter = { thinking: 0 };
   const sections = messages.map((message) => {
-    if (!isPlainRecord(message)) return `### entry\n${stableStringify(message)}`;
+    if (!isPlainRecord(message)) {
+      return `### entry\n${isJsonOmittedValue(message) ? "null" : stableStringify(message)}`;
+    }
     if (ownValue(message, "placeholder") === "fold") {
       const id = String(ownValue(message, "id"));
       const children = Number(ownValue(message, "children") ?? 0);
@@ -1611,11 +1618,15 @@ export function renderHistoryText(messages: readonly unknown[]): {
     }
     const body = historyContent(ownValue(message, "content"), counter);
     // Any other own field (a bash command, a summary, an error message) is content the
-    // reader may need; only the bookkeeping above is dropped.
-    const extras = Object.keys(message).filter((key) => !HISTORY_METADATA_KEYS.has(key))
-      .sort().map((key) => {
-        const value = (message as Record<string, unknown>)[key];
-        return `${key}: ${typeof value === "string" ? value : stableStringify(value)}`;
+    // reader may need; only the bookkeeping above and JSON-omitted property values (such as
+    // `details: undefined` on a projected `custom_message`) are dropped, matching `safeJson`.
+    const extras = Object.keys(message)
+      .filter((key) => !HISTORY_METADATA_KEYS.has(key))
+      .sort()
+      .flatMap((key) => {
+        const value = ownValue(message, key);
+        if (isJsonOmittedValue(value)) return [];
+        return [`${key}: ${typeof value === "string" ? value : stableStringify(value)}`];
       });
     return [header, ...extras, ...(body ? [body] : [])].join("\n");
   });

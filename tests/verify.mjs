@@ -21108,6 +21108,168 @@ async function gateOverflowRollbackHandlesRecoverableLengthAndContextEdits() {
   };
 }
 
+/**
+ * GATE 195: PEEK SKIPS JSON-OMITTED MESSAGE FIELDS (2026-12-29).
+ *
+ * `sessionEntryMessages` projects every `custom_message` entry with explicit keys
+ * `{ role: "custom", customType, content, display, details: entry.details, timestamp }`.
+ * When an extension calls `pi.sendMessage({ customType, content })` without `details`
+ * (including pi-canon and pi-fold's own overflow recovery notice), `details` is an own
+ * property whose value is `undefined`. `evidenceSha256` and `safeJson` drop `undefined`,
+ * `function`, and `symbol` object properties (matching `JSON.stringify`), so the message
+ * hashes and folds cleanly. `renderHistoryText` previously called `stableStringify(value)`
+ * directly on every own non-metadata key, throwing `Value is not JSON-serializable` on
+ * every `peek` of a fold containing such a custom message.
+ *
+ * ANTI-VACUITY: on the pre-fix runtime, `peekFoldSource` and runtime `peek` both throw
+ * `Value is not JSON-serializable` on the projected `custom_message` without `details`.
+ */
+async function gatePeekSkipsJsonOmittedFields() {
+  const built = makeFixture({ turns: 6, resultChars: 1_500, chapterChars: 1_000, sessionId: "peek-json-omitted" });
+  const insertAt = built.entries.findIndex((entry) => entry.id === built.turnEntries[0][0]) + 1;
+  const customWithoutDetails = {
+    type: "custom_message",
+    id: "custom-no-details",
+    parentId: built.entries[insertAt - 1].id,
+    customType: "pi-canon",
+    display: false,
+    content: "Canon note injected without details.",
+    timestamp: "2026-12-29T14:40:44.000Z",
+  };
+  const customWithNullDetails = {
+    type: "custom_message",
+    id: "custom-null-details",
+    parentId: customWithoutDetails.id,
+    customType: "pi-note-null",
+    display: true,
+    content: "Custom note with explicit null details.",
+    details: null,
+    timestamp: "2026-12-29T14:40:45.000Z",
+  };
+  const customWithObjectDetails = {
+    type: "custom_message",
+    id: "custom-object-details",
+    parentId: customWithNullDetails.id,
+    customType: "pi-note-obj",
+    display: true,
+    content: "Custom note with object details.",
+    details: { source: "kept", count: 2 },
+    timestamp: "2026-12-29T14:40:46.000Z",
+  };
+  built.entries.splice(insertAt, 0, customWithoutDetails, customWithNullDetails, customWithObjectDetails);
+  built.entries[insertAt + 3].parentId = customWithObjectDetails.id;
+  built.messages = built.entries.flatMap(context.sessionEntryMessages);
+  built.snapshot = context.mapActiveContext({
+    sessionId: built.sessionId,
+    eventMessages: built.messages,
+    contextEntries: built.entries,
+  });
+
+  const projectedNoDetails = built.messages.find((msg) => msg.role === "custom" && msg.customType === "pi-canon");
+  assert(projectedNoDetails, "custom_message without details failed to project");
+  assert(Object.prototype.hasOwnProperty.call(projectedNoDetails, "details") && projectedNoDetails.details === undefined,
+    "fixture did not produce an own details: undefined property");
+
+  const spanIds = [
+    built.turnEntries[0][0],
+    customWithoutDetails.id,
+    customWithNullDetails.id,
+    customWithObjectDetails.id,
+    ...built.turnEntries[0].slice(1),
+  ];
+  const candidate = context.manualFoldCandidate(built.snapshot, context.emptyActiveContextState(built.sessionId), spanIds);
+  const committed = await commitCandidate(context.emptyActiveContextState(built.sessionId), built.snapshot, candidate, {
+    brief: "Turn 0 with custom messages.",
+  });
+  const foldId = committed.prepared.id;
+
+  const peek = context.peekFoldSource({
+    foldId,
+    state: committed.state,
+    entries: built.entries,
+    sessionId: built.sessionId,
+    maximumBytes: 200_000,
+  });
+  assert.equal(peek.sourceFormat, "history-text");
+  assert.equal(peek.truncated, false);
+  assert(peek.source.includes("customType: pi-canon"), "customType missing from peek");
+  assert(peek.source.includes("Canon note injected without details."), "custom body missing from peek");
+  assert(!peek.source.includes("details: undefined"), "undefined details leaked into peek");
+  assert(peek.source.includes("details: null"), "explicit null details was dropped from peek");
+  assert(peek.source.includes('details: {"source":"kept","count":2}'), "object details changed in peek");
+
+  // JSON-roundtrip parity: a reloaded message without `details` renders byte-identically
+  // to the live projection that holds `{ details: undefined }`.
+  const recovered = context.recoverFoldMessages({
+    foldId,
+    state: committed.state,
+    entries: built.entries,
+    sessionId: built.sessionId,
+  });
+  const jsonRoundTripped = JSON.parse(JSON.stringify(recovered));
+  assert.equal(
+    peek.source,
+    context.renderHistoryText(jsonRoundTripped).text,
+    "live projection and JSON-reloaded custom message rendered differently",
+  );
+
+  // Full runtime peek tool surface on the persisted session branch.
+  const runtime = makeRuntime(built, {
+    initialEntries: [
+      ...built.entries,
+      stateEntry(built.sessionId, committed.state, "gate-195-state", built.entries.at(-1).id),
+    ],
+  });
+  runtime.ctx.sessionManager.buildSessionContext = () => ({ messages: runtime.branch.flatMap(context.sessionEntryMessages) });
+  await startRuntime(runtime);
+  const toolPeek = await toolCall(runtime, { action: "peek", id: foldId, bytes: 200_000 });
+  assert.notEqual(toolPeek.isError, true, "runtime peek returned an error on custom_message without details");
+  assert.equal(toolPeek.details.action, "peek");
+  assert.equal(toolPeek.details.source, peek.source);
+
+  // Direct renderHistoryText edge cases: undefined, function, and symbol property values
+  // follow safeJson omission semantics, while genuine non-JSON values (bigint) still fail loudly.
+  const edgeRendered = context.renderHistoryText([
+    {
+      role: "custom",
+      customType: "edge",
+      content: [
+        { type: "text", text: "kept text" },
+        undefined,
+        { type: "toolCall", name: "read", id: "c1", arguments: undefined },
+        { type: "toolCall", name: "read", id: "c2", arguments: Symbol("omitted") },
+      ],
+      display: undefined,
+      details: undefined,
+      helper: () => "ignored",
+      marker: Symbol("ignored"),
+      extra: 42,
+    },
+    { role: "user", content: Symbol("omitted-content") },
+  ]);
+  assert(edgeRendered.text.includes("customType: edge"));
+  assert(edgeRendered.text.includes("extra: 42"));
+  assert(edgeRendered.text.includes("kept text"));
+  assert(edgeRendered.text.includes("[tool call: read (c1)]"));
+  assert(edgeRendered.text.includes("[tool call: read (c2)]"));
+  for (const forbidden of ["details:", "display:", "helper:", "marker:"]) {
+    assert(!edgeRendered.text.includes(forbidden), `JSON-omitted property ${forbidden} leaked into renderHistoryText`);
+  }
+  assert.throws(
+    () => context.renderHistoryText([{ role: "custom", customType: "bad", content: "x", big: 1n }]),
+    /Value is not JSON-serializable/,
+    "genuine non-JSON bigint value was swallowed",
+  );
+
+  return {
+    customEntries: 3,
+    jsonRoundTripExact: true,
+    runtimePeekOk: true,
+    edgeKindsHandled: ["undefined", "function", "symbol"],
+    bigintRejected: true,
+  };
+}
+
 const gates = [
   [1, "Registration, parse and deployment branding", gateRegistrationAndBranding],
   [2, "The durable record: lattice, chain and rollback", gateDurableRecord],
@@ -21249,6 +21411,7 @@ const gates = [
   [192, "Anthropic thinking blocks drop on prefix mismatch", gateAnthropicThinkingBlockBinding],
   [193, "Fold closure caps stay bounded and persist failures roll back", gateFoldClosurePersistenceBoundsAndRollback],
   [194, "Overflow rollback handles Pi 1.12 recoverable-length and context_edit tails", gateOverflowRollbackHandlesRecoverableLengthAndContextEdits],
+  [195, "Peek skips JSON-omitted message fields such as undefined custom details", gatePeekSkipsJsonOmittedFields],
   [189, "The package entry is the whole deployment", gatePackageEntryIsTheWholeDeployment],
   [174, "A bounded delta run keeps the replay bounded", gateBoundedDeltaRun],
   [175, "A fold is proven once per replay", gateFoldProvenOncePerReplay],
