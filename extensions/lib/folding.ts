@@ -1543,8 +1543,9 @@ export const PEEK_SOURCE_FORMAT = "history-text";
 // Provider bookkeeping a history read never needs. It is what makes a message array
 // look like an exported model transcript, and none of it is work content.
 const HISTORY_METADATA_KEYS = new Set([
-  "role", "content", "provider", "model", "api", "usage", "responseId", "stopReason",
-  "timestamp", "toolCallId", "toolName", "isError",
+  "role", "content", "provider", "model", "responseModel", "api", "usage", "responseId",
+  "stopReason", "rawStopReason", "thinkingLevel", "providerThinkingLevel", "diagnostics",
+  "endTurn", "deferred", "timestamp", "durationMs", "toolCallId", "toolName", "isError",
 ]);
 
 function isJsonOmittedValue(value: unknown): boolean {

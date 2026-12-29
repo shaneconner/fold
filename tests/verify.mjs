@@ -19608,8 +19608,14 @@ async function gatePeekOmitsThinkingWithoutChangingSource() {
       { type: "thinking", thinking: "SYNTHETIC-THOUGHT-187", thinkingSignature: "SYNTHETIC-SIGNATURE-187" },
       { type: "redacted_thinking", data: "SYNTHETIC-REDACTED-187" },
     );
-    Object.assign(message, { provider: "anthropic", model: "claude-synthetic-187", api: "anthropic-messages",
-      usage: { input: 1, output: 2 }, responseId: "msg_synthetic_187", stopReason: message.stopReason ?? "stop" });
+    Object.assign(message, {
+      provider: "anthropic", model: "claude-synthetic-187", responseModel: "claude-synthetic-187-20261229",
+      api: "anthropic-messages", usage: { input: 1, output: 2 }, responseId: "msg_synthetic_187",
+      stopReason: message.stopReason ?? "stop", rawStopReason: "end_turn",
+      thinkingLevel: "max", providerThinkingLevel: "max", durationMs: 1_234, endTurn: true,
+      deferred: { id: "def_187" },
+      diagnostics: [{ type: "openai_input_transformations", details: { transformations: [{ type: "reasoning", id: "rs_synthetic_187", action: "removed", reason: "prefix_mismatch" }] } }],
+    });
   }
   // A word in actual work content is not a reasoning block and must stay verbatim.
   built.messages[0].content[0].text += ' The document says "thinking" and "signature".';
@@ -19642,7 +19648,11 @@ async function gatePeekOmitsThinkingWithoutChangingSource() {
   const originals = built.entries.filter(entry => built.turnEntries[0].includes(entry.id)).map(entry => entry.message);
   // Issue #12: the read is plain text, not message JSON with provider metadata.
   assert.throws(() => JSON.parse(peek.source), SyntaxError, "peek still returned message JSON");
-  for (const field of ['"role"', '"provider"', '"model"', '"usage"', '"responseId"', '"stopReason"', '"api"']) {
+  for (const field of [
+    '"role"', '"provider"', '"model"', '"usage"', '"responseId"', '"stopReason"', '"api"',
+    "diagnostics:", "durationMs:", "providerThinkingLevel:", "thinkingLevel:", "rawStopReason:",
+    "responseModel:", "endTurn:", "deferred:", "rs_synthetic_187",
+  ]) {
     assert(!peek.source.includes(field), `peek replayed ${field} metadata`);
   }
   for (const message of originals) {
